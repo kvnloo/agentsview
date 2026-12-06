@@ -110,7 +110,10 @@ func requireBoundWorktreeMappings(cfg config.Config, database *db.DB) error {
 // repairOpenOptions are localArchiveOpenOptions with an ownership check that
 // runs before adoption can change the archive's recorded owner.
 func repairOpenOptions(cfg config.Config) []db.OpenOption {
-	options := []db.OpenOption{db.WithConfiguredWorktreeMappings(cfg.WorktreeMappings)}
+	options := []db.OpenOption{
+		db.WithConfiguredWorktreeMappings(cfg.WorktreeMappings),
+		db.WithDisableTrigramFTS(cfg.DisableTrigramFTS),
+	}
 	if cfg.InstallationID == "" {
 		return options
 	}

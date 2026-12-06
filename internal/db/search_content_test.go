@@ -139,7 +139,7 @@ func TestSearchContentThinkingDedupeMatches(t *testing.T) {
 		}{
 			{"codebuddy", "Answer", "needle", nil, "needle", []string{"thinking"}},
 			{"codebuddy_literal_marker", "The literal marker is [Thinking]", "needle", nil, "needle", []string{"thinking"}},
-			{"multiple_inline_blocks", "[Thinking]\nab\n[/Thinking]\n[Thinking]\ncd\n[/Thinking]\nanswer", "ab\n\ncd", nil, "cd", []string{"message"}},
+			{"multiple_inline_blocks", "[Thinking]\nab\n[/Thinking]\n[Thinking]\ncd\n[/Thinking]\nanswer", "ab\n\ncd", nil, "cd", []string{"thinking"}},
 			{"shared_start", strings.Repeat("shared ", 12) + "answer", strings.Repeat("shared ", 12) + "reasoningneedle", nil, "reasoningneedle", []string{"thinking"}},
 			{"projected_dialogue", "answerneedle [Thinking]\nanswerneedle\n[/Thinking]", "answerneedle", new("answerneedle"), "answerneedle", []string{"message", "thinking"}},
 		} {

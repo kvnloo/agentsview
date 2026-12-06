@@ -50,7 +50,7 @@ func TestSearchRankWalkMatchesFullRanking(t *testing.T) {
 		insertMessages(t, d, userMsg(id, 2, "handler"))
 	}
 
-	walk, err := walkSearchRanks(ctx, d.getReader(), "messages_fts", "messages_fts.rendered MATCH ?", []any{`"handler"`}, 2, math.MinInt64)
+	walk, err := walkSearchRanks(ctx, d.getReader(), "messages_fts", "messages_fts MATCH ?", []any{`"handler"`}, 2, math.MinInt64)
 	require.NoError(t, err)
 	require.NotNil(t, walk, "the walk must serve a page with distinct ranks")
 	assert.False(t, walk.complete)
@@ -160,12 +160,12 @@ func TestSearchRankWalkTiers(t *testing.T) {
 		}
 	})
 	t.Run("boundary", func(t *testing.T) {
-		floor, err := searchTierFloor(ctx, d.getReader(), "messages_fts", "messages_fts.rendered MATCH ?", []any{`"boundaryword"`})
+		floor, err := searchTierFloor(ctx, d.getReader(), "messages_fts", "messages_fts MATCH ?", []any{`"boundaryword"`})
 		require.NoError(t, err)
 		assert.Equal(t, int64(math.MinInt64), floor)
 		_, err = d.getWriter().ExecContext(ctx, `INSERT INTO messages(session_id,ordinal,role,content) VALUES ('boundary',65536,'user','boundaryword')`)
 		require.NoError(t, err)
-		floor, err = searchTierFloor(ctx, d.getReader(), "messages_fts", "messages_fts.rendered MATCH ?", []any{`"boundaryword"`})
+		floor, err = searchTierFloor(ctx, d.getReader(), "messages_fts", "messages_fts MATCH ?", []any{`"boundaryword"`})
 		require.NoError(t, err)
 		assert.Greater(t, floor, int64(math.MinInt64))
 	})

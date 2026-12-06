@@ -11,7 +11,7 @@ import (
 
 // The same corpus version invalidates ordinary FTS and the CJK fingerprint.
 const (
-	searchCorpusVersion         = "1"
+	searchCorpusVersion         = "2"
 	searchCorpusVersionStatsKey = "message_search_corpus_version"
 )
 
@@ -146,8 +146,10 @@ func (db *DB) RepairMessageFTS(ctx context.Context) error {
 				db.messageFTSRepairPending.Store(false)
 			}
 			if db.searchIndexRepairPending.Load() {
-				if _, err := ensureSubstringIndex(ctx, w, nil, false); err != nil {
-					return false, err
+				if !db.disableTrigramFTS {
+					if _, err := ensureSubstringIndex(ctx, w, nil, false); err != nil {
+						return false, err
+					}
 				}
 				if _, err := ensureCJKFTS(ctx, w, false, false); err != nil {
 					return false, err
@@ -161,15 +163,19 @@ func (db *DB) RepairMessageFTS(ctx context.Context) error {
 				db.recallFTSRepairPending.Store(false)
 			}
 			if db.toolSubstringRepairPending.Load() {
-				done, err := repairToolSubstringBatch(ctx, w, &toolBuilder)
-				if err != nil {
-					return false, err
+				if db.disableTrigramFTS {
+					db.toolSubstringRepairPending.Store(false)
+				} else {
+					done, err := repairToolSubstringBatch(ctx, w, &toolBuilder)
+					if err != nil {
+						return false, err
+					}
+					if !done {
+						return false, nil
+					}
+					toolBuilder = nil
+					db.toolSubstringRepairPending.Store(false)
 				}
-				if !done {
-					return false, nil
-				}
-				toolBuilder = nil
-				db.toolSubstringRepairPending.Store(false)
 			}
 			if searchPending {
 				return false, nil

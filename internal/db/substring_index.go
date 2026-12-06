@@ -3,11 +3,18 @@ package db
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
+)
+
+const (
+	substringIndexVersion         = "2"
+	substringIndexVersionStatsKey = "message_substring_index_version"
 )
 
 // The substring index lists, for each three-character sequence, the messages
@@ -17,10 +24,12 @@ import (
 // still applies its LIKE to each candidate, so the index only has to return
 // a superset: it folds case for every script, while LIKE folds only ASCII.
 // Dialogue text and thinking text get separate tables because a detail=none
-// table cannot tell which column a sequence came from.
-const schemaSubstringIndex = `
+// table cannot tell which column a sequence came from. Legacy rows whose
+// dialogue_text is NULL strip closed [Thinking]...[/Thinking] blocks so raw
+// thinking/JSON blobs are never trigram-indexed into message_trigram_fts.
+var schemaSubstringIndex = `
 CREATE VIEW IF NOT EXISTS message_trigram_source AS
-SELECT id, session_id, COALESCE(dialogue_text, content) AS content,
+SELECT id, session_id, COALESCE(dialogue_text, ` + sqlStripThinkingExpr("content") + `) AS content,
     thinking_text AS thinking FROM messages;
 CREATE VIRTUAL TABLE IF NOT EXISTS message_trigram_fts USING fts5(
     content,
@@ -34,18 +43,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS thinking_trigram_fts USING fts5(
 );
 CREATE TRIGGER IF NOT EXISTS messages_trigram_ai AFTER INSERT ON messages BEGIN
     INSERT INTO message_trigram_fts(rowid, content)
-        VALUES (new.id, COALESCE(new.dialogue_text, new.content));
+        VALUES (new.id, COALESCE(new.dialogue_text, ` + sqlStripThinkingExpr("new.content") + `));
     INSERT INTO thinking_trigram_fts(rowid, thinking) VALUES (new.id, new.thinking_text);
 END;
 ` + messagesTrigramADTriggerDDL + `
 CREATE TRIGGER IF NOT EXISTS messages_trigram_au
 AFTER UPDATE OF content, dialogue_text, thinking_text ON messages BEGIN
     INSERT INTO message_trigram_fts(message_trigram_fts, rowid, content)
-        SELECT 'delete', old.id, COALESCE(old.dialogue_text, old.content)
-        WHERE COALESCE(old.dialogue_text, old.content) IS NOT COALESCE(new.dialogue_text, new.content);
+        WITH vals(old_c, new_c) AS (
+            SELECT COALESCE(old.dialogue_text, ` + sqlStripThinkingExpr("old.content") + `),
+                   COALESCE(new.dialogue_text, ` + sqlStripThinkingExpr("new.content") + `)
+        )
+        SELECT 'delete', old.id, old_c FROM vals WHERE old_c IS NOT new_c;
     INSERT INTO message_trigram_fts(rowid, content)
-        SELECT new.id, COALESCE(new.dialogue_text, new.content)
-        WHERE COALESCE(old.dialogue_text, old.content) IS NOT COALESCE(new.dialogue_text, new.content);
+        WITH vals(old_c, new_c) AS (
+            SELECT COALESCE(old.dialogue_text, ` + sqlStripThinkingExpr("old.content") + `),
+                   COALESCE(new.dialogue_text, ` + sqlStripThinkingExpr("new.content") + `)
+        )
+        SELECT new.id, new_c FROM vals WHERE old_c IS NOT new_c;
     INSERT INTO thinking_trigram_fts(thinking_trigram_fts, rowid, thinking)
         SELECT 'delete', old.id, old.thinking_text WHERE old.thinking_text IS NOT new.thinking_text;
     INSERT INTO thinking_trigram_fts(rowid, thinking)
@@ -55,10 +70,10 @@ END;
 
 // messagesTrigramADTriggerDDL mirrors message row removals into the trigram
 // substring FTS tables.
-const messagesTrigramADTriggerDDL = `
+var messagesTrigramADTriggerDDL = `
 CREATE TRIGGER IF NOT EXISTS messages_trigram_ad AFTER DELETE ON messages BEGIN
     INSERT INTO message_trigram_fts(message_trigram_fts, rowid, content)
-        VALUES ('delete', old.id, COALESCE(old.dialogue_text, old.content));
+        VALUES ('delete', old.id, COALESCE(old.dialogue_text, ` + sqlStripThinkingExpr("old.content") + `));
     INSERT INTO thinking_trigram_fts(thinking_trigram_fts, rowid, thinking)
         VALUES ('delete', old.id, old.thinking_text);
 END;
@@ -482,10 +497,49 @@ func setToolSubstringFTSConfigTx(ctx context.Context, tx *sql.Tx, index string, 
 	return err
 }
 
+// dropAllTrigramIndexes removes message, thinking, and tool trigram FTS5
+// tables, views, triggers, and version markers when trigram FTS is disabled.
+func dropAllTrigramIndexes(ctx context.Context, w *writerHandle) error {
+	var present bool
+	if err := w.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM sqlite_master
+		WHERE name IN (
+			'message_trigram_fts', 'thinking_trigram_fts', 'message_trigram_source',
+			'tool_input_trigram_fts', 'tool_result_trigram_fts', 'tool_event_trigram_fts'
+		)
+	) OR EXISTS(
+		SELECT 1 FROM stats WHERE key IN (?, ?)
+	)`, substringIndexVersionStatsKey, toolSubstringStateKey).Scan(&present); err != nil {
+		return fmt.Errorf("checking trigram indexes: %w", err)
+	}
+	if !present {
+		return nil
+	}
+	tx, err := w.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmts := slices.Concat(dropSubstringIndexSQL, dropToolSubstringSQL())
+	for _, stmt := range stmts {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("dropping trigram index (%s): %w", stmt, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx,
+		"DELETE FROM stats WHERE key IN (?, ?)",
+		substringIndexVersionStatsKey, toolSubstringStateKey,
+	); err != nil {
+		return fmt.Errorf("clearing trigram index state: %w", err)
+	}
+	return tx.Commit()
+}
+
 // ensureSubstringIndex builds the substring index once for an archive that
-// lacks it, after column migrations have added thinking_text. The build reads
-// every message body, so a large archive waits for it on the first writable
-// open after an upgrade. Builds without FTS5 keep scanning bodies.
+// lacks it or holds an older corpus version, after column migrations have added
+// thinking_text. The build reads every message body, so a large archive waits
+// for it on the first writable open after an upgrade. Builds without FTS5 keep
+// scanning bodies.
 func ensureSubstringIndex(ctx context.Context, w *writerHandle, progress OpenProgressFunc, deferBuild bool) (bool, error) {
 	var available, exists bool
 	if err := w.QueryRowContext(ctx,
@@ -494,8 +548,24 @@ func ensureSubstringIndex(ctx context.Context, w *writerHandle, progress OpenPro
 	).Scan(&available, &exists); err != nil {
 		return false, fmt.Errorf("checking substring index: %w", err)
 	}
-	if !available || exists {
+	if !available {
 		return false, nil
+	}
+	if exists {
+		var version string
+		err := w.QueryRowContext(ctx,
+			"SELECT CAST(value AS TEXT) FROM stats WHERE key = ?",
+			substringIndexVersionStatsKey,
+		).Scan(&version)
+		if err == nil {
+			stored, parseErr := strconv.Atoi(version)
+			current, _ := strconv.Atoi(substringIndexVersion)
+			if parseErr == nil && stored >= current {
+				return false, nil
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("reading substring index version: %w", err)
+		}
 	}
 	if deferBuild {
 		var hasMessages bool
@@ -528,6 +598,12 @@ func rebuildSubstringIndex(ctx context.Context, w *writerHandle) error {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("building substring index: %w", err)
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO stats(key, value) VALUES(?, ?)
+		ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+		substringIndexVersionStatsKey, substringIndexVersion,
+	); err != nil {
+		return fmt.Errorf("storing substring index version: %w", err)
 	}
 	return tx.Commit()
 }

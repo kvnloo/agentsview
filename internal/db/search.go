@@ -490,10 +490,11 @@ func (db *DB) search(ctx context.Context, f SearchFilter, cjk bool) (SearchPage,
 	}
 
 	// innerWhere selects the message matches used by both search branches.
-	matchSQL := "messages_fts.rendered MATCH ?"
-	if hasFTSColumnFilter(f.Query) {
-		matchSQL = "messages_fts MATCH ?"
-	}
+	// Plain and thinking-stripped rows index their text once in content with
+	// rendered left empty; messages with additional non-thinking rendered text
+	// (such as inline tool calls) populate rendered as well. Matching across
+	// messages_fts searches both without double-indexing identical text.
+	matchSQL := "messages_fts MATCH ?"
 	innerWhere := []string{
 		matchSQL,
 		"s2.deleted_at IS NULL",

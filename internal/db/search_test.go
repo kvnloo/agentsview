@@ -177,11 +177,11 @@ func TestSearchRenderedTranscript(t *testing.T) {
 		id      string
 		snippet string
 	}{
-		{`"alpha beta"`, "", ""},
-		{`"alpha beta" OR absent`, "", ""},
-		{`"alpha beta" NOT absent`, "", ""},
-		{`"alpha" NOT "alpha beta"`, "classified", "<mark>alpha</mark>"},
-		{`"alpha beta" AND gamma`, "", ""},
+		{`"consider options"`, "", ""},
+		{`"consider options" OR absent`, "", ""},
+		{`"consider options" NOT absent`, "", ""},
+		{`"alpha" NOT "consider options"`, "classified", "<mark>alpha</mark>"},
+		{`"alpha beta"`, "classified", "<mark>alpha beta</mark>"},
 		{`alpha`, "classified", "<mark>alpha</mark>"},
 		{`"alpha" AND content:alpha`, "classified", "<mark>alpha</mark>"},
 		{`"go test"`, "classified", "[Bash: <mark>go test</mark> ./widget]"},
@@ -202,18 +202,18 @@ func TestSearchRenderedTranscript(t *testing.T) {
 			require.Len(t, page.Results, 1)
 			assert.Equal(t, tc.id, page.Results[0].SessionID)
 			assert.Contains(t, page.Results[0].Snippet, tc.snippet)
-			if tc.id == "classified" && tc.query != `"alpha" AND content:alpha` {
-				assert.Contains(t, page.Results[0].Snippet, "[Thinking]")
+			if tc.id == "classified" {
+				assert.NotContains(t, page.Results[0].Snippet, "[Thinking]")
 			}
 		})
 	}
-	_, err := d.getWriter().Exec(t.Context(), "UPDATE sessions SET display_name = 'alpha beta' WHERE id = 'classified'")
+	_, err := d.getWriter().Exec(t.Context(), "UPDATE sessions SET display_name = 'consider options' WHERE id = 'classified'")
 	require.NoError(t, err)
-	page, err := d.Search(t.Context(), SearchFilter{Query: `"alpha beta"`, Project: "proj"})
+	page, err := d.Search(t.Context(), SearchFilter{Query: `"consider options"`, Project: "proj"})
 	require.NoError(t, err)
 	require.Len(t, page.Results, 1)
 	assert.Equal(t, "classified", page.Results[0].SessionID)
-	assert.Equal(t, -1, page.Results[0].Ordinal, "dialogue-only phrases must leave the name match visible")
+	assert.Equal(t, -1, page.Results[0].Ordinal, "stripped thinking blocks must leave the name match visible")
 }
 
 func TestSearch(t *testing.T) {
