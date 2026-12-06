@@ -181,7 +181,7 @@ func TestDialogueProjectionSeparatesMessagesAndThinking(t *testing.T) {
 				for _, term := range []string{"answerneedle", "reasoningneedle", "file.txt"} {
 					page, err := d.SearchContent(t.Context(), ContentSearchFilter{Pattern: term, Mode: mode, Sources: []string{"messages"}})
 					require.NoError(t, err)
-					if classified && term != "answerneedle" {
+					if term == "reasoningneedle" || (classified && term != "answerneedle") {
 						assert.Empty(t, page.Matches, "%s %s", mode, term)
 					} else {
 						require.Len(t, page.Matches, 1, "%s %s", mode, term)
@@ -189,14 +189,12 @@ func TestDialogueProjectionSeparatesMessagesAndThinking(t *testing.T) {
 					}
 				}
 			}
-			if classified {
-				for _, mode := range []string{"substring", "regex"} {
-					for _, sources := range [][]string{nil, {"thinking"}} {
-						page, err := d.SearchContent(t.Context(), ContentSearchFilter{Pattern: "reasoningneedle", Mode: mode, Sources: sources})
-						require.NoError(t, err)
-						require.Len(t, page.Matches, 1)
-						assert.Equal(t, "thinking", page.Matches[0].Location)
-					}
+			for _, mode := range []string{"substring", "regex"} {
+				for _, sources := range [][]string{nil, {"thinking"}} {
+					page, err := d.SearchContent(t.Context(), ContentSearchFilter{Pattern: "reasoningneedle", Mode: mode, Sources: sources})
+					require.NoError(t, err)
+					require.Len(t, page.Matches, 1)
+					assert.Equal(t, "thinking", page.Matches[0].Location)
 				}
 			}
 		})
@@ -395,7 +393,7 @@ func TestRepairMessageFTSInvalidatesSavedSearchPage(t *testing.T) {
 		insertMessages(t, d, Message{SessionID: "first", Role: "user", Content: "needle"})
 		insertMessages(t, d, Message{SessionID: "second", Role: "user", Content: "needle"})
 		_, err := d.getWriter().Exec(t.Context(), `INSERT INTO messages_fts(messages_fts, rowid, rendered, content)
- SELECT 'delete', id, content, COALESCE(dialogue_text, content) FROM messages WHERE session_id='second'`)
+ SELECT 'delete', v.id, v.rendered, v.content FROM message_search_content v JOIN messages m ON m.id = v.id WHERE m.session_id='second'`)
 		require.NoError(t, err)
 		filter := SearchFilter{Query: "needle"}
 		page, err := d.Search(t.Context(), filter)

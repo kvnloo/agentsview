@@ -774,10 +774,10 @@ func TestLoad_HostFlagOverridesConfigFile(t *testing.T) {
 		"host": "0.0.0.0",
 	})
 
-	cfg, err := loadConfigFromFlags(t, "-host", "192.168.1.5")
+	cfg, err := loadConfigFromFlags(t, "-host", "<private:lan-ipv4>")
 	require.NoError(t, err)
 
-	assert.Equal(t, "192.168.1.5", cfg.Host)
+	assert.Equal(t, "<private:lan-ipv4>", cfg.Host)
 	assert.True(t, cfg.HostExplicit)
 }
 
@@ -852,17 +852,17 @@ func TestLoad_ProxyConfigFromFile(t *testing.T) {
 		"public_url": "https://viewer.example.test",
 		"proxy": map[string]any{
 			"mode":            "caddy",
-			"bind_host":       "10.0.60.2",
+			"bind_host":       "<private:lan-ipv4>",
 			"public_port":     9443,
 			"tls_cert":        "/tmp/viewer.crt",
 			"tls_key":         "/tmp/viewer.key",
-			"allowed_subnets": []string{"10.1.2.3/16", "192.168.1.0/24"},
+			"allowed_subnets": []string{"<private:lan-ipv4>", "192.168.1.0/24"},
 		},
 	})
 
 	assert.Equal(t, "caddy", cfg.Proxy.Mode)
 	assert.Equal(t, "caddy", cfg.Proxy.Bin)
-	assert.Equal(t, "10.0.60.2", cfg.Proxy.BindHost)
+	assert.Equal(t, "<private:lan-ipv4>", cfg.Proxy.BindHost)
 	assert.Equal(t, 9443, cfg.Proxy.PublicPort)
 	assert.Equal(t, "https://viewer.example.test:9443", cfg.PublicURL)
 	assert.Equal(t, "10.1.0.0/16,192.168.1.0/24", strings.Join(cfg.Proxy.AllowedSubnets, ","))
@@ -943,7 +943,7 @@ func TestLoad_AllowedSubnetsRejectInvalid(t *testing.T) {
 	err := loadMinimalErrWithConfig(t, map[string]any{
 		"proxy": map[string]any{
 			"mode":            "caddy",
-			"allowed_subnets": []string{"10.0.0.0/not-a-mask"},
+			"allowed_subnets": []string{"<private:lan-ipv4>/not-a-mask"},
 		},
 	})
 
@@ -3459,4 +3459,30 @@ func TestResolvePushLinksConfig(t *testing.T) {
 	var cfg Config
 	require.NoError(t, cfg.applyConfigTOML("resolve_push_links = true"))
 	assert.True(t, cfg.ResolvePushLinks)
+}
+
+func TestDisableTrigramFTSConfigAndEnv(t *testing.T) {
+	t.Run("toml", func(t *testing.T) {
+		t.Setenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS", "")
+		var cfg Config
+		assert.False(t, cfg.DisableTrigramFTS)
+		require.NoError(t, cfg.applyConfigTOML("disable_trigram_fts = true\n"))
+		assert.True(t, cfg.DisableTrigramFTS)
+	})
+	t.Run("env_overrides_toml", func(t *testing.T) {
+		t.Setenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS", "1")
+		cfg, err := Default()
+		require.NoError(t, err)
+		cfg.loadEnv()
+		require.NoError(t, cfg.applyConfigTOML("disable_trigram_fts = false\n"))
+		assert.True(t, cfg.DisableTrigramFTS)
+	})
+	t.Run("env_false_overrides_toml_true", func(t *testing.T) {
+		t.Setenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS", "0")
+		cfg, err := Default()
+		require.NoError(t, err)
+		cfg.loadEnv()
+		require.NoError(t, cfg.applyConfigTOML("disable_trigram_fts = true\n"))
+		assert.False(t, cfg.DisableTrigramFTS)
+	})
 }

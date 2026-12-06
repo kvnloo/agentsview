@@ -240,7 +240,7 @@ type contentWordFilter struct {
 }
 
 func (f contentWordFilter) fullWhere(q contentWords) (string, []any) {
-	where := f.where + strings.Repeat(` AND agentsview_phrase_match(COALESCE(m.dialogue_text, m.content), ?)`, len(q.phrases))
+	where := f.where + strings.Repeat(` AND agentsview_phrase_match(`+sqlMessageDialogueExpr("m.")+`, ?)`, len(q.phrases))
 	args := make([]any, 0, len(f.args)+len(q.phrases))
 	args = append(args, f.args...)
 	for _, phrase := range q.phrases {
@@ -1781,7 +1781,7 @@ func hydrateContentWordPage(
 	}
 	rows, err := tx.QueryContext(ctx,
 		`SELECT m.id, m.session_id, s.project, s.agent, s.transcript_revision,
-			m.role, m.ordinal, COALESCE(m.timestamp,''), COALESCE(m.dialogue_text, m.content)
+			m.role, m.ordinal, COALESCE(m.timestamp,''), `+sqlMessageDialogueExpr("m.")+`
 		FROM json_each(?) j
 		CROSS JOIN messages m ON m.id = j.value
 		CROSS JOIN sessions s ON s.id = m.session_id`,
@@ -1887,7 +1887,7 @@ func (db *DB) searchContentWords(
 			if matches, total, err = exactContentRows(ctx, snapshot.tx, f, candidates, len(q.terms)); err != nil {
 				return nil, err
 			}
-			filter.where += ` AND COALESCE(m.dialogue_text, m.content) NOT LIKE ? ESCAPE '\'`
+			filter.where += ` AND ` + sqlMessageDialogueExpr("m.") + ` NOT LIKE ? ESCAPE '\'`
 			filter.args = append(filter.args, "%"+escapeLike(f.Pattern)+"%")
 		}
 		if len(matches) > f.Limit {
@@ -2017,7 +2017,7 @@ func substringBatchRows(
 	// Keep source IDs and body columns aligned with substringUnion.
 	query := `SELECT session_id, project, agent, transcript_revision, location, role, tool_name,
 			ordinal, ts, CASE WHEN rn > ? AND rn < ? THEN CASE src
-			WHEN 0 THEN (SELECT COALESCE(dialogue_text, content) FROM messages WHERE id = row_id)
+			WHEN 0 THEN (SELECT ` + sqlMessageDialogueExpr("") + ` FROM messages WHERE id = row_id)
 			WHEN 1 THEN (SELECT input_json FROM tool_calls WHERE id = row_id)
 			WHEN 2 THEN (SELECT result_content FROM tool_calls WHERE id = row_id)
 			WHEN 3 THEN (SELECT content FROM tool_result_events WHERE id = row_id)

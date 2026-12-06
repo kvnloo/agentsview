@@ -18,9 +18,14 @@ func TestCJKFTSRenderedTranscript(t *testing.T) {
 		Content:      "かな [Thinking] consider options [/Thinking] カタカナ [Read: 検索方法]",
 		DialogueText: new("かな カタカナ"),
 	})
-	page, err := d.Search(t.Context(), SearchFilter{Query: `"かな カタカナ"`})
+	page, err := d.Search(t.Context(), SearchFilter{Query: `"consider options"`})
 	require.NoError(t, err)
 	assert.Empty(t, page.Results)
+
+	page, err = d.Search(t.Context(), SearchFilter{Query: `"かな カタカナ"`})
+	require.NoError(t, err)
+	require.Len(t, page.Results, 1)
+	assert.Equal(t, "classified", page.Results[0].SessionID)
 
 	page, err = d.Search(t.Context(), SearchFilter{Query: `"検索方法"`})
 	require.NoError(t, err)

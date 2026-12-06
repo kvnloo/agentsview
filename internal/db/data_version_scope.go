@@ -104,6 +104,7 @@ var dataVersionScopes = map[int][]parser.AgentType{
 	206:                    {parser.AgentAntigravity, parser.AgentAntigravityCLI},
 	207:                    {}, // Older binaries export Cursor conversation keys whole; nothing to reparse.
 	SessionPushDataVersion: {}, // Older binaries cannot preserve pushed receipts; nothing to reparse.
+	209:                    {parser.AgentHermes, parser.AgentAugureDesktop},
 }
 
 // dataVersionSessionScopes optionally narrows a scoped version to sessions
@@ -342,8 +343,11 @@ func (db *DB) CompleteScopedUpgrade(ctx context.Context) error {
 		if err != nil || cleared == 0 {
 			return err
 		}
-		pending, err = prepareToolSubstringIndexTx(ctx, tx)
-		return err
+		if !db.disableTrigramFTS {
+			pending, err = prepareToolSubstringIndexTx(ctx, tx)
+			return err
+		}
+		return nil
 	}); err != nil {
 		return err
 	}

@@ -756,9 +756,14 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // in place; source and session identities are unchanged.)
 // (207: preserve Cursor conversation keys when exporting usage.)
 // (208: prevent older binaries from writing archives with pushed sessions.)
+// (209: extract human-readable thinking only from Hermes reasoning_details and
+// codex_reasoning_items, never raw native_assistant JSON or base64 signatures,
+// and populate DialogueText and ThinkingText on Hermes/Augure Desktop messages.
+// Re-parse Hermes and Augure Desktop sources in place; source and session
+// identities are unchanged.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = SessionPushDataVersion
+	dataVersion                         = 209
 )
 
 const archiveOnlyVersionBase = 1 << 20
@@ -821,22 +826,84 @@ const ClassifierHashKey = "is_automated_classifier_hash"
 //go:embed schema.sql
 var schemaSQL string
 
+const sqlTrimWhitespace = "' ' || char(9) || char(10) || char(13)"
+
+// sqlStripThinkingExpr returns a pure SQLite expression that strips every
+// closed [Thinking]...[/Thinking] block from col. Rows without both markers
+// skip the recursive CTE entirely, keeping ordinary inserts and PK lookups O(1).
+func sqlStripThinkingExpr(col string) string {
+	return `CASE
+    WHEN instr(` + col + `, '[Thinking]') = 0 OR instr(` + col + `, '[/Thinking]') = 0 THEN ` + col + `
+    ELSE (
+        WITH RECURSIVE s(rem, acc) AS (
+            SELECT ` + col + `, ''
+            UNION ALL
+            SELECT
+                substr(
+                    substr(rem, instr(rem, '[Thinking]') + 10),
+                    instr(substr(rem, instr(rem, '[Thinking]') + 10), '[/Thinking]') + 11
+                ),
+                acc || substr(rem, 1, instr(rem, '[Thinking]') - 1)
+            FROM s
+            WHERE instr(rem, '[Thinking]') > 0
+              AND instr(substr(rem, instr(rem, '[Thinking]') + 10), '[/Thinking]') > 0
+        )
+        SELECT acc || rem FROM s
+        WHERE instr(rem, '[Thinking]') = 0
+           OR instr(substr(rem, instr(rem, '[Thinking]') + 10), '[/Thinking]') = 0
+        LIMIT 1
+    )
+END`
+}
+
+// sqlMessageDialogueExpr returns the searchable message text expression for a
+// messages row: dialogue_text when classified, otherwise content with closed
+// [Thinking]...[/Thinking] blocks stripped. Matches message_search_content and
+// message_trigram_source so indexed and scanned lexical searches agree.
+func sqlMessageDialogueExpr(prefix string) string {
+	return "COALESCE(" + prefix + "dialogue_text, " + sqlStripThinkingExpr(prefix+"content") + ")"
+}
+
+func messageFTSInsertStmt(table, rowPrefix string) string {
+	return `INSERT INTO ` + table + `(rowid, rendered, content)
+    WITH cleaned(clean_content) AS (SELECT ` + sqlStripThinkingExpr(rowPrefix+".content") + `)
+    SELECT ` + rowPrefix + `.id,
+        CASE
+            WHEN ` + rowPrefix + `.dialogue_text IS NULL OR ` + rowPrefix + `.dialogue_text = ` + rowPrefix + `.content THEN ''
+            WHEN trim(clean_content, ` + sqlTrimWhitespace + `) = trim(` + rowPrefix + `.dialogue_text, ` + sqlTrimWhitespace + `) THEN ''
+            ELSE clean_content
+        END,
+        COALESCE(` + rowPrefix + `.dialogue_text, clean_content)
+    FROM cleaned;`
+}
+
+func messageFTSDeleteStmt(table, rowPrefix string) string {
+	return `INSERT INTO ` + table + `(` + table + `, rowid, rendered, content)
+    WITH cleaned(clean_content) AS (SELECT ` + sqlStripThinkingExpr(rowPrefix+".content") + `)
+    SELECT 'delete', ` + rowPrefix + `.id,
+        CASE
+            WHEN ` + rowPrefix + `.dialogue_text IS NULL OR ` + rowPrefix + `.dialogue_text = ` + rowPrefix + `.content THEN ''
+            WHEN trim(clean_content, ` + sqlTrimWhitespace + `) = trim(` + rowPrefix + `.dialogue_text, ` + sqlTrimWhitespace + `) THEN ''
+            ELSE clean_content
+        END,
+        COALESCE(` + rowPrefix + `.dialogue_text, clean_content)
+    FROM cleaned;`
+}
+
 // messagesADTriggerDDL is the AFTER DELETE trigger that mirrors row
 // removals into the FTS5 shadow tables.
-const messagesADTriggerDDL = `
+var messagesADTriggerDDL = `
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-    INSERT INTO messages_fts(messages_fts, rowid, rendered, content)
-        VALUES('delete', old.id, old.content, COALESCE(old.dialogue_text, old.content));
+    ` + messageFTSDeleteStmt("messages_fts", "old") + `
 END;
 `
 
-const messagesAUTriggerDDL = `
+var messagesAUTriggerDDL = `
 CREATE TRIGGER IF NOT EXISTS messages_au
 AFTER UPDATE OF content, dialogue_text ON messages
 WHEN old.content IS NOT new.content OR old.dialogue_text IS NOT new.dialogue_text BEGIN
-    INSERT INTO messages_fts(messages_fts, rowid, rendered, content)
-        VALUES('delete', old.id, old.content, COALESCE(old.dialogue_text, old.content));
-    INSERT INTO messages_fts(rowid, rendered, content) VALUES (new.id, new.content, COALESCE(new.dialogue_text, new.content));
+    ` + messageFTSDeleteStmt("messages_fts", "old") + `
+    ` + messageFTSInsertStmt("messages_fts", "new") + `
 END;
 `
 
@@ -846,24 +913,37 @@ const cjkFTSRuntimeMatchesSQL = `EXISTS (
       AND CAST(value AS TEXT) = agentsview_cjk_fts_fingerprint()
 )`
 
-const messagesCJKADTriggerDDL = `
+var messagesCJKADTriggerDDL = `
 CREATE TEMP TRIGGER IF NOT EXISTS messages_cjk_ad
 AFTER DELETE ON main.messages
 WHEN ` + cjkFTSRuntimeMatchesSQL + ` BEGIN
-    INSERT INTO messages_cjk_fts(messages_cjk_fts, rowid, rendered, content)
-        VALUES('delete', old.id, old.content, COALESCE(old.dialogue_text, old.content));
+    ` + messageFTSDeleteStmt("messages_cjk_fts", "old") + `
 END;
 `
 
-// Each row indexes its full transcript in rendered and its dialogue in content.
-const schemaMessageSearchView = `
+// Each message indexes dialogue in content (with [Thinking]...[/Thinking]
+// blocks stripped for legacy rows where dialogue_text is NULL) and populates
+// rendered only when non-thinking rendered text differs from content (such as
+// inline tool renderings). Identical content/rendered pairs leave rendered
+// empty so FTS5 never double-indexes the same text.
+var schemaMessageSearchView = `
 CREATE VIEW IF NOT EXISTS message_search_content AS
-SELECT id, session_id, content AS rendered,
-    COALESCE(dialogue_text, content) AS content FROM messages
+SELECT id, session_id,
+    CASE
+        WHEN dialogue_text IS NULL OR dialogue_text = orig_content THEN ''
+        WHEN trim(clean_content, ` + sqlTrimWhitespace + `) = trim(dialogue_text, ` + sqlTrimWhitespace + `) THEN ''
+        ELSE clean_content
+    END AS rendered,
+    COALESCE(dialogue_text, clean_content) AS content
+FROM (
+    SELECT id, session_id, content AS orig_content, dialogue_text,
+        ` + sqlStripThinkingExpr("content") + ` AS clean_content
+    FROM messages
+)
 UNION ALL SELECT id, NULL, text, '' FROM image_text_cache;
 `
 
-const schemaFTS = schemaMessageSearchView + `
+var schemaFTS = schemaMessageSearchView + `
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content, rendered,
     content='message_search_content',
@@ -872,7 +952,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 );
 
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts(rowid, rendered, content) VALUES (new.id, new.content, COALESCE(new.dialogue_text, new.content));
+    ` + messageFTSInsertStmt("messages_fts", "new") + `
 END;
 ` + messagesADTriggerDDL + messagesAUTriggerDDL + `
 CREATE TRIGGER IF NOT EXISTS image_text_ai AFTER INSERT ON image_text_cache BEGIN
@@ -896,7 +976,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_cjk_fts USING fts5(
 );
 `
 
-const schemaCJKFTSTriggers = `
+var schemaCJKFTSTriggers = `
 CREATE TEMP TRIGGER IF NOT EXISTS image_text_cjk_ai AFTER INSERT ON main.image_text_cache
 WHEN ` + cjkFTSRuntimeMatchesSQL + ` BEGIN
     INSERT INTO messages_cjk_fts(rowid, rendered, content) VALUES(new.id, new.text, '');
@@ -913,16 +993,15 @@ END;
 CREATE TEMP TRIGGER IF NOT EXISTS messages_cjk_ai
 AFTER INSERT ON main.messages
 WHEN ` + cjkFTSRuntimeMatchesSQL + ` BEGIN
-    INSERT INTO messages_cjk_fts(rowid, rendered, content) VALUES (new.id, new.content, COALESCE(new.dialogue_text, new.content));
+    ` + messageFTSInsertStmt("messages_cjk_fts", "new") + `
 END;
 ` + messagesCJKADTriggerDDL + `
 CREATE TEMP TRIGGER IF NOT EXISTS messages_cjk_au
 AFTER UPDATE OF content, dialogue_text ON main.messages
 WHEN (old.content IS NOT new.content OR old.dialogue_text IS NOT new.dialogue_text)
  AND ` + cjkFTSRuntimeMatchesSQL + ` BEGIN
-    INSERT INTO messages_cjk_fts(messages_cjk_fts, rowid, rendered, content)
-        VALUES('delete', old.id, old.content, COALESCE(old.dialogue_text, old.content));
-    INSERT INTO messages_cjk_fts(rowid, rendered, content) VALUES (new.id, new.content, COALESCE(new.dialogue_text, new.content));
+    ` + messageFTSDeleteStmt("messages_cjk_fts", "old") + `
+    ` + messageFTSInsertStmt("messages_cjk_fts", "new") + `
 END;
 
 -- The persistent BEFORE triggers mark a session pending without consulting
@@ -1069,6 +1148,7 @@ type DB struct {
 	deferredMaintenancePending atomic.Bool
 	deferredRepositoryProjects atomic.Bool
 	deferToolIndex             bool
+	disableTrigramFTS          bool
 	searchRepairQueued         chan struct{}
 	prLinksBackfillPending     atomic.Bool
 	// scopedRepairOwed is set once a scoped upgrade clears its marker and
@@ -1820,10 +1900,23 @@ type openOptions struct {
 	deferRepositoryProjectRepair bool
 	deferMessageFTSRepair        bool
 	deferToolIndex               bool
+	disableTrigramFTS            bool
 	deferPRLinksBackfill         bool
 	deferMaintenance             bool
 	configuredWorktreeRules      []worktree.Rule
 	adoptArchiveOwnership        func(context.Context, *DB) error
+}
+
+// WithDisableTrigramFTS disables building and maintaining SQLite trigram
+// substring FTS5 tables on this handle. Existing trigram tables are dropped
+// on writable open so substring, regex, and terms searches fall back to scans.
+func WithDisableTrigramFTS(disable bool) OpenOption {
+	return func(options *openOptions) { options.disableTrigramFTS = disable }
+}
+
+// TrigramFTSDisabled reports whether trigram FTS5 index maintenance is disabled.
+func (db *DB) TrigramFTSDisabled() bool {
+	return db.disableTrigramFTS
 }
 
 // WithDeferredToolIndex leaves tool index building to a background owner.
@@ -1967,6 +2060,9 @@ func open(
 }
 
 func (db *DB) prepareToolIndexLocked(ctx context.Context, progress OpenProgressFunc, deferBuild bool) error {
+	if db.disableTrigramFTS {
+		return nil
+	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	w := db.getWriter()
@@ -3969,12 +4065,18 @@ func (db *DB) migrateColumns(ctx context.Context, progress OpenProgressFunc, def
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	deferred, err := ensureSubstringIndex(ctx, w, progress, deferMessageFTSRepair)
-	if err != nil {
-		return err
-	}
-	if deferred {
-		db.searchIndexRepairPending.Store(true)
+	if db.disableTrigramFTS {
+		if err := dropAllTrigramIndexes(ctx, w); err != nil {
+			return err
+		}
+	} else {
+		deferred, err := ensureSubstringIndex(ctx, w, progress, deferMessageFTSRepair)
+		if err != nil {
+			return err
+		}
+		if deferred {
+			db.searchIndexRepairPending.Store(true)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -5649,6 +5751,7 @@ func openAndInitDSN(
 	db := &DB{
 		path: path, usageCache: newUsageCacheManager(path),
 		deferToolIndex:     options.deferToolIndex,
+		disableTrigramFTS:  options.disableTrigramFTS,
 		searchRepairQueued: make(chan struct{}, 1),
 		usageKept:          newDailyUsageMemo(),
 		activityKept:       newActivityKeptMemo(),
@@ -5847,7 +5950,9 @@ func (db *DB) DropFTS(ctx context.Context) error {
 		}
 	}
 	if _, err := tx.ExecContext(ctx,
-		"DELETE FROM stats WHERE key IN (?, ?, ?)", cjkFTSFingerprintStatsKey, searchCorpusVersionStatsKey, toolSubstringStateKey,
+		"DELETE FROM stats WHERE key IN (?, ?, ?, ?)",
+		cjkFTSFingerprintStatsKey, searchCorpusVersionStatsKey,
+		substringIndexVersionStatsKey, toolSubstringStateKey,
 	); err != nil {
 		return fmt.Errorf("clearing FTS versions: %w", err)
 	}
@@ -5869,14 +5974,23 @@ func (db *DB) RebuildFTS(ctx context.Context) error {
 			return false, err
 		}
 		db.messageFTSRepairPending.Store(false)
-		if err := rebuildSubstringIndex(ctx, w); err != nil {
-			return false, err
+		var pending bool
+		if db.disableTrigramFTS {
+			if err := dropAllTrigramIndexes(ctx, w); err != nil {
+				return false, err
+			}
+			db.toolSubstringRepairPending.Store(false)
+		} else {
+			if err := rebuildSubstringIndex(ctx, w); err != nil {
+				return false, err
+			}
+			var err error
+			pending, err = prepareToolSubstringIndex(ctx, w)
+			if err != nil {
+				return false, err
+			}
+			db.toolSubstringRepairPending.Store(pending)
 		}
-		pending, err := prepareToolSubstringIndex(ctx, w)
-		if err != nil {
-			return false, err
-		}
-		db.toolSubstringRepairPending.Store(pending)
 		if _, err := ensureCJKFTS(ctx, w, true, false); err != nil {
 			return false, fmt.Errorf("rebuild CJK fts index: %w", err)
 		}

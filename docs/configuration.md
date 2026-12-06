@@ -348,6 +348,7 @@ syncing while idle, set `sync_idle_after` to `"0"` and restart the server.
 | `[proxy]`                           | Managed proxy configuration table — see [Remote Access](/docs/remote-access/)                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `disable_update_check`              | Disable the automatic update check (see [Privacy](#privacy-and-telemetry))                                                                                                                                                                                                                                                                                                                                                                                         |
 | `scan_protected_paths`              | Allow Git discovery inside macOS privacy-protected folders and volumes under `/Volumes`, accepting one consent prompt per location — see [macOS Protected Folders](#macos-protected-folders)                                                                                                                                                                                                                                                                                     |
+| `disable_trigram_fts`               | Disable building and maintaining SQLite trigram substring FTS5 indexes (`message_trigram_fts`, `thinking_trigram_fts`, and `tool_*_trigram_fts`) to reduce archive disk footprint; substring, regex, and terms searches continue to work via direct scans (also configurable via `AGENTSVIEW_DISABLE_TRIGRAM_FTS=1`)                                                                                                                                                                |
 | `[pg]`                              | PostgreSQL sync configuration — see [PostgreSQL Sync](/docs/pg-sync/)                                                                                                                                                                                                                                                                                                                                                                                                            |
 | `[clickhouse]`                      | ClickHouse sync configuration — see [ClickHouse Sync](/docs/clickhouse-sync/)                                                                                                                                                                                                                                                                                                                                                                                                    |
 | `[vector]`                          | Opt-in semantic-search index; model settings live in `[vector.embeddings]`, named endpoints in `[vector.embeddings.servers.<name>]`, embedding schedule in `[vector.embed]` — see [Semantic Search](/docs/semantic-search/#enabling-vector) for every key                                                                                                                                                                                                                        |
@@ -2342,7 +2343,7 @@ then add its path and the exact snapshot ID from the backup report to
 ```toml
 [[archive_sources]]
 name = "retired-desktop"
-repository = "/mnt/archives/desktop/backup-repo"
+repository = "<private:mount-path>/desktop/backup-repo"
 snapshot = "<snapshot ID>"
 ```
 
@@ -2352,7 +2353,7 @@ If you already have an archive directory, set `directory` instead of
 ```toml
 [[archive_sources]]
 name = "saved-history"
-directory = "/mnt/archives/restored"
+directory = "<private:mount-path>/restored"
 machine_name = "Previous workstation" # Optional; defaults to the captured name.
 ```
 
@@ -2724,7 +2725,7 @@ AgentsView skips these locations during discovery:
     `~/Dropbox`
 - `~/Library/Mobile Documents` (iCloud Drive)
 - Removable and network volumes mounted under `/Volumes`, such as
-    `/Volumes/External`
+    `<private:volume-path>`
 
 The `/Volumes` rule matters most when AgentsView runs as a background service:
 macOS displays the consent prompt on the console, so a `launchd` agent on a Mac

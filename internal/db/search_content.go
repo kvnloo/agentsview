@@ -533,7 +533,7 @@ func substringUnion(
 			JOIN sessions s ON s.id = m.session_id
 			WHERE m.%s AND %s LIKE ? ESCAPE '\'%s AND %s`,
 			scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()),
-			"COALESCE(m.dialogue_text, m.content)", candidates.message.sql, sysPred))
+			sqlMessageDialogueExpr("m."), candidates.message.sql, sysPred))
 		args = append(args, scopeArgs...)
 		args = append(args, like)
 		args = append(args, candidates.message.args...)
@@ -548,9 +548,9 @@ func substringUnion(
 				COALESCE(s.ended_at, s.started_at, '') AS sort_ts,
 				4 AS src, m.id AS row_id
 			FROM messages m JOIN sessions s ON s.id = m.session_id
-			WHERE m.%s AND (%t OR m.dialogue_text IS NOT NULL OR m.content NOT LIKE ? ESCAPE '\') AND m.thinking_text LIKE ? ESCAPE '\'%s AND %s`,
+			WHERE m.%s AND (%t OR m.dialogue_text IS NOT NULL OR %s NOT LIKE ? ESCAPE '\') AND m.thinking_text LIKE ? ESCAPE '\'%s AND %s`,
 			scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()),
-			!hasSource(f, "messages"), candidates.thinking.sql, sysPred))
+			!hasSource(f, "messages"), sqlMessageDialogueExpr("m."), candidates.thinking.sql, sysPred))
 		args = append(args, scopeArgs...)
 		args = append(args, like, like)
 		args = append(args, candidates.thinking.args...)
@@ -962,7 +962,8 @@ func regexCandidateRows(
 	}
 	if hasSource(f, "messages") {
 		args = append(args, scopeArgs...)
-		w := prefilterClause("COALESCE(m.dialogue_text, m.content)") + candidates.message.sql
+		msgText := sqlMessageDialogueExpr("m.")
+		w := prefilterClause(msgText) + candidates.message.sql
 		args = append(args, candidates.message.args...)
 		branches = append(branches, fmt.Sprintf(`
 			SELECT m.session_id AS session_id, s.project AS project,
@@ -977,7 +978,7 @@ func regexCandidateRows(
 			FROM messages m
 			JOIN sessions s ON s.id = m.session_id
 			WHERE m.%s AND %s AND %s`,
-			"COALESCE(m.dialogue_text, m.content)", scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()), w, sysPred))
+			msgText, scope+" AND "+LexicalAnchorScopeSQL(f, "s", "m", SQLiteQueryDialect()), w, sysPred))
 	}
 	if hasSource(f, "thinking") {
 		args = append(args, scopeArgs...)
@@ -1345,14 +1346,14 @@ func (db *DB) searchContentFTS(
 	query := fmt.Sprintf(`
 		SELECT m.session_id, s.project, s.agent,
 			s.transcript_revision, 'message', m.role, '',
-			m.ordinal, COALESCE(m.timestamp,'') AS ts, COALESCE(m.dialogue_text, m.content) AS snippet,
+			m.ordinal, COALESCE(m.timestamp,'') AS ts, %s AS snippet,
 			%s AS term_hits, 0
 		FROM messages_fts
 		JOIN messages m ON m.id = messages_fts.rowid
 		JOIN sessions s ON s.id = m.session_id
 		WHERE messages_fts.content MATCH ? AND %s AND m.%s
 		ORDER BY rank ASC, m.ordinal ASC, m.id ASC
-		LIMIT ? OFFSET ?`, termHits, sysPred, scope)
+		LIMIT ? OFFSET ?`, sqlMessageDialogueExpr("m."), termHits, sysPred, scope)
 	query = strings.ReplaceAll(query, "messages_fts", ftsQuery.table)
 	args = append(args, ftsQuery.match)
 	args = append(args, scopeArgs...)
