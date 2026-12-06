@@ -2044,7 +2044,10 @@ func openDBWithOpener(
 // config.toml worktree rules to that owner's machine key before startup
 // repairs repository project names.
 func localArchiveOpenOptions(cfg config.Config) []db.OpenOption {
-	options := []db.OpenOption{db.WithConfiguredWorktreeMappings(cfg.WorktreeMappings)}
+	options := []db.OpenOption{
+		db.WithConfiguredWorktreeMappings(cfg.WorktreeMappings),
+		db.WithDisableTrigramFTS(cfg.DisableTrigramFTS),
+	}
 	if cfg.InstallationID == "" {
 		return options
 	}

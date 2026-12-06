@@ -201,7 +201,10 @@ func (e *Engine) resyncBuildLocked(
 		"Opening temporary database",
 		"",
 	)
-	newDB, err := db.OpenWithArchiveContent(ctx, tempPath, e.db.ArchiveContent())
+	newDB, err := db.OpenWithProgress(
+		ctx, tempPath, e.db.ArchiveContent(), nil,
+		db.WithDisableTrigramFTS(e.db.TrigramFTSDisabled()),
+	)
 	if err != nil {
 		log.Printf("resync: open temp db: %v", err)
 		restoreSkipCache()

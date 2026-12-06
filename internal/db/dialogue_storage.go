@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 )
 
 // StoredDialogue returns the dialogue_text value every backend writes for a
@@ -21,7 +22,8 @@ import (
 // readers restore the projection. The mirrors only search the column and keep
 // no marker.
 func StoredDialogue(content, thinking string, dialogue *string) (stored *string, isContent bool) {
-	if dialogue != nil && thinking == "" && *dialogue == content {
+	if dialogue != nil && thinking == "" && *dialogue == content &&
+		!(strings.Contains(content, "[Thinking]") && strings.Contains(content, "[/Thinking]")) {
 		return nil, true
 	}
 	return dialogue, false
@@ -122,7 +124,8 @@ func addDialogueIsContent(ctx context.Context, w *writerHandle, progress OpenPro
 		}
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE messages SET dialogue_text = NULL, dialogue_is_content = 1
-		WHERE dialogue_text = content AND thinking_text = ''`)
+		WHERE dialogue_text = content AND thinking_text = ''
+		  AND NOT (instr(content, '[Thinking]') > 0 AND instr(content, '[/Thinking]') > 0)`)
 	if err != nil {
 		return fmt.Errorf("deduplicating dialogue text: %w", err)
 	}
@@ -193,7 +196,8 @@ func dedupeDialogueBatchLocked(ctx context.Context, w *writerHandle) (bool, erro
 		return false, fmt.Errorf("dropping CJK update FTS trigger: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE messages SET dialogue_text = NULL, dialogue_is_content = 1
-		WHERE id > ? AND id <= ? AND dialogue_text = content AND thinking_text = ''`, cursor, maxID); err != nil {
+		WHERE id > ? AND id <= ? AND dialogue_text = content AND thinking_text = ''
+		  AND NOT (instr(content, '[Thinking]') > 0 AND instr(content, '[/Thinking]') > 0)`, cursor, maxID); err != nil {
 		return false, fmt.Errorf("deduplicating dialogue text batch: %w", err)
 	}
 	if hadUpdateTrigger {

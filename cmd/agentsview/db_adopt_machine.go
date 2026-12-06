@@ -54,6 +54,7 @@ func newDBAdoptMachineCommand() *cobra.Command {
 				applyClassifierConfig(cfg)
 				return db.OpenWithProgress(ctx, cfg.DBPath, cfg.ArchiveContent, nil,
 					db.WithConfiguredWorktreeMappings(cfg.WorktreeMappings),
+					db.WithDisableTrigramFTS(cfg.DisableTrigramFTS),
 					db.WithArchiveOwnership(func(ctx context.Context, database *db.DB) error {
 						return database.AdoptMachineIdentity(ctx, cfg.InstallationID, machines)
 					}))

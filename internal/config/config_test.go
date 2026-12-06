@@ -3460,3 +3460,29 @@ func TestResolvePushLinksConfig(t *testing.T) {
 	require.NoError(t, cfg.applyConfigTOML("resolve_push_links = true"))
 	assert.True(t, cfg.ResolvePushLinks)
 }
+
+func TestDisableTrigramFTSConfigAndEnv(t *testing.T) {
+	t.Run("toml", func(t *testing.T) {
+		t.Setenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS", "")
+		var cfg Config
+		assert.False(t, cfg.DisableTrigramFTS)
+		require.NoError(t, cfg.applyConfigTOML("disable_trigram_fts = true\n"))
+		assert.True(t, cfg.DisableTrigramFTS)
+	})
+	t.Run("env_overrides_toml", func(t *testing.T) {
+		t.Setenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS", "1")
+		cfg, err := Default()
+		require.NoError(t, err)
+		cfg.loadEnv()
+		require.NoError(t, cfg.applyConfigTOML("disable_trigram_fts = false\n"))
+		assert.True(t, cfg.DisableTrigramFTS)
+	})
+	t.Run("env_false_overrides_toml_true", func(t *testing.T) {
+		t.Setenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS", "0")
+		cfg, err := Default()
+		require.NoError(t, err)
+		cfg.loadEnv()
+		require.NoError(t, cfg.applyConfigTOML("disable_trigram_fts = true\n"))
+		assert.False(t, cfg.DisableTrigramFTS)
+	})
+}

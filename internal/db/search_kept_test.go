@@ -98,7 +98,7 @@ func TestCJKRepairPublishesSearchTokenWithIndex(t *testing.T) {
 		seedSearchSession(t, d, id, "project", [][2]string{{"user", "法国的首都是巴黎。"}})
 	}
 	_, err := d.getWriter().ExecContext(ctx, `INSERT INTO messages_cjk_fts(messages_cjk_fts, rowid, rendered, content)
- SELECT 'delete', id, content, COALESCE(dialogue_text, content) FROM messages WHERE session_id='second'`)
+ SELECT 'delete', v.id, v.rendered, v.content FROM message_search_content v JOIN messages m ON m.id = v.id WHERE m.session_id='second'`)
 	require.NoError(t, err)
 	filter := SearchFilter{Query: "巴黎"}
 	page, err := d.Search(ctx, filter)

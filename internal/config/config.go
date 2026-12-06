@@ -1291,6 +1291,12 @@ type Config struct {
 	// location in exchange for that detail. No effect off macOS.
 	ScanProtectedPaths bool `json:"-" toml:"scan_protected_paths"`
 
+	// DisableTrigramFTS disables building and maintaining SQLite trigram
+	// substring FTS5 indexes (message_trigram_fts, thinking_trigram_fts, and
+	// tool_*_trigram_fts). Substring, regex, and terms searches remain fully
+	// functional via direct scanning. Config-file and environment only.
+	DisableTrigramFTS bool `json:"-" toml:"disable_trigram_fts"`
+
 	// EventsCoalesceInterval is the minimum wall-clock time between
 	// SSE data_changed broadcasts to connected clients. Emits that
 	// arrive within this window after a prior broadcast are coalesced
@@ -2120,6 +2126,7 @@ func (c *Config) applyConfigTOML(data string) error {
 		DisabledAgents                 []string               `toml:"disabled_agents"`
 		SyncIncludeCwdPrefixes         []string               `toml:"sync_include_cwd_prefixes"`
 		ScanProtectedPaths             bool                   `toml:"scan_protected_paths"`
+		DisableTrigramFTS              bool                   `toml:"disable_trigram_fts"`
 		ResultContentBlockedCategories []string               `toml:"result_content_blocked_categories"`
 		ToolResultImages               string                 `toml:"tool_result_images"`
 		Terminal                       TerminalConfig         `toml:"terminal"`
@@ -2287,6 +2294,9 @@ func (c *Config) applyConfigTOML(data string) error {
 	}
 	if file.ScanProtectedPaths {
 		c.ScanProtectedPaths = true
+	}
+	if meta.IsDefined("disable_trigram_fts") && os.Getenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS") == "" {
+		c.DisableTrigramFTS = file.DisableTrigramFTS
 	}
 	if file.ResultContentBlockedCategories != nil {
 		c.ResultContentBlockedCategories = file.ResultContentBlockedCategories
@@ -2921,6 +2931,9 @@ func (c *Config) loadEnv() {
 	}
 	if v := os.Getenv("AGENTSVIEW_DISABLE_UPDATE_CHECK"); v != "" {
 		c.DisableUpdateCheck = v == "1" || v == "true"
+	}
+	if v := os.Getenv("AGENTSVIEW_DISABLE_TRIGRAM_FTS"); v != "" {
+		c.DisableTrigramFTS = v == "1" || v == "true"
 	}
 	if v := os.Getenv("AGENTSVIEW_ARCHIVE_CONTENT"); v != "" {
 		if policy, err := ParseArchiveContent(v); err == nil {

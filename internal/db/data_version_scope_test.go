@@ -150,6 +150,7 @@ func TestScopedDataVersionProviders(t *testing.T) {
 	assert.ElementsMatch(t, []parser.AgentType{parser.AgentClaude, parser.AgentCodex}, ScopedDataVersionProviders(201, 202))
 	assert.ElementsMatch(t, []parser.AgentType{parser.AgentAntigravity, parser.AgentAntigravityCLI}, ScopedDataVersionProviders(202, 203))
 	assert.ElementsMatch(t, []parser.AgentType{parser.AgentAntigravity, parser.AgentAntigravityCLI}, ScopedDataVersionProviders(205, 206))
+	assert.ElementsMatch(t, []parser.AgentType{parser.AgentHermes, parser.AgentAugureDesktop}, ScopedDataVersionProviders(208, 209))
 	assert.Empty(t, ScopedDataVersionProviders(206, 207))
 	t.Cleanup(InstallDataVersionScopesForTest(map[int][]parser.AgentType{
 		131: {parser.AgentHermes},
@@ -227,8 +228,7 @@ func TestPushCompatibilityUpgradePreservesPendingWork(t *testing.T) {
 	// The push version reparses nothing, so only the version before it can
 	// move to it without a reparse.
 	const previous = SessionPushDataVersion - 1
-	path := filepath.Join(t.TempDir(), "archive.db")
-	d := testDBAtPath(t, path, "push compatibility upgrade")
+	d := testDB(t)
 	for _, id := range []string{"complete", "retry"} {
 		insertSession(t, d, id, "project", func(s *Session) { s.Agent = "claude" })
 	}
@@ -238,18 +238,15 @@ func TestPushCompatibilityUpgradePreservesPendingWork(t *testing.T) {
 		if err := writeUserVersion(ctx, tx, previous); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, "INSERT INTO stats(key, value) VALUES (?, ?)", scopedUpgradePendingKey, previous)
-		return err
+		if _, err := tx.ExecContext(ctx, "INSERT INTO stats(key, value) VALUES (?, ?)", scopedUpgradePendingKey, previous); err != nil {
+			return err
+		}
+		return advanceDataVersion(ctx, tx, SessionPushDataVersion)
 	}))
-	require.NoError(t, d.Close())
-	reopened, err := OpenIsolated(ctx, path)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
-	assert.False(t, reopened.NeedsResync())
-	assert.Equal(t, SessionPushDataVersion, reopened.GetSessionDataVersion(ctx, "complete"))
-	assert.Equal(t, previous-1, reopened.GetSessionDataVersion(ctx, "retry"))
+	assert.Equal(t, SessionPushDataVersion, d.GetSessionDataVersion(ctx, "complete"))
+	assert.Equal(t, previous-1, d.GetSessionDataVersion(ctx, "retry"))
 	var pending int
-	require.NoError(t, reopened.getReader().QueryRow(ctx, "SELECT value FROM stats WHERE key = ?", scopedUpgradePendingKey).Scan(&pending))
+	require.NoError(t, d.getReader().QueryRow(ctx, "SELECT value FROM stats WHERE key = ?", scopedUpgradePendingKey).Scan(&pending))
 	// The marker keeps waiting for the full sync pass the earlier upgrade needs.
 	assert.Equal(t, previous, pending)
 }

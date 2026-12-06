@@ -2720,3 +2720,204 @@ func TestHermesDisplayMetadataChangeUpdatesFingerprintAndParse(t *testing.T) {
 	require.Len(t, afterOut.Results, 1)
 	assert.Len(t, afterOut.Results[0].Result.Messages, beforeCount-1)
 }
+
+func TestParseHermesReasoningDetailsAndDialogueProjection(t *testing.T) {
+	sig := strings.Repeat("QWJjZGVmMDEyMzQ1Njc4OQ==", 32)
+	redactedBlob := strings.Repeat("UmVkYWN0ZWRDaXBoZXJ0ZXh0", 24)
+	encryptedCodex := strings.Repeat("RW5jcnlwdGVkQ29kZXhCbG9i", 32)
+
+	nativeWithThinking := `[{"type":"claude-subscription-directsdk-experimental.native_assistant","version":1,"messages":[{"type":"message","role":"assistant","content":[{"type":"thinking","thinking":"Inspecting the schema layout.","signature":"` + sig + `"},{"type":"redacted_thinking","data":"` + redactedBlob + `"},{"type":"text","text":"Visible reply prose."},{"type":"tool_use","id":"call_1","name":"terminal","input":{"command":"ls"}}]}],"projection":{"content":"Visible reply prose."}}]`
+	nativeWithoutThinking := `[{"type":"claude-subscription-directsdk-experimental.native_assistant","version":1,"messages":[{"type":"message","role":"assistant","content":[{"type":"text","text":"Plain assistant answer."},{"type":"tool_use","id":"call_2","name":"read_file","input":{"path":"main.go"}}]}],"projection":{"content":"Plain assistant answer."}}]`
+	directThinkingSigned := `[{"type":"thinking","thinking":"Check port bindings.","signature":"` + sig + `"}]`
+	encryptedOnly := `[{"type":"redacted_thinking","data":"` + redactedBlob + `"},{"type":"reasoning.encrypted","data":"` + redactedBlob + `"}]`
+	openRouterDetails := `[{"type":"reasoning.summary","summary":"Short summary."},{"type":"reasoning.text","text":"Detailed step.","signature":"` + sig + `"}]`
+	codexWithSummary := `[{"type":"reasoning","id":"rs_1","encrypted_content":"` + encryptedCodex + `","summary":[{"type":"summary_text","text":"Checking parser state"}]}]`
+	codexEncryptedOnly := `[{"type":"reasoning","id":"rs_2","encrypted_content":"` + encryptedCodex + `","summary":[]}]`
+
+	cases := []struct {
+		name             string
+		content          string
+		reasoning        string
+		reasoningContent string
+		reasoningDetails string
+		codexReasoning   string
+		toolCalls        string
+		wantHasThinking  bool
+		wantThinking     string
+		wantDialogue     string
+		wantContent      string
+	}{
+		{
+			name:             "native_assistant_with_thinking_and_signature",
+			content:          "Visible reply prose.",
+			reasoningDetails: nativeWithThinking,
+			wantHasThinking:  true,
+			wantThinking:     "Inspecting the schema layout.",
+			wantDialogue:     "Visible reply prose.",
+			wantContent:      "[Thinking]\nInspecting the schema layout.\n[/Thinking]\nVisible reply prose.",
+		},
+		{
+			name:             "native_assistant_without_thinking",
+			content:          "Plain assistant answer.",
+			reasoningDetails: nativeWithoutThinking,
+			wantHasThinking:  false,
+			wantThinking:     "",
+			wantDialogue:     "Plain assistant answer.",
+			wantContent:      "Plain assistant answer.",
+		},
+		{
+			name:             "native_assistant_tool_only_no_thinking",
+			content:          "",
+			reasoningDetails: nativeWithoutThinking,
+			toolCalls:        `[{"id":"call_2","function":{"name":"read_file","arguments":"{\"path\":\"main.go\"}"}}]`,
+			wantHasThinking:  false,
+			wantThinking:     "",
+			wantDialogue:     "",
+			wantContent:      "",
+		},
+		{
+			name:             "direct_thinking_array_strips_signature",
+			content:          "Port checked.",
+			reasoningDetails: directThinkingSigned,
+			wantHasThinking:  true,
+			wantThinking:     "Check port bindings.",
+			wantDialogue:     "Port checked.",
+			wantContent:      "[Thinking]\nCheck port bindings.\n[/Thinking]\nPort checked.",
+		},
+		{
+			name:             "encrypted_and_redacted_only",
+			content:          "Encrypted reply.",
+			reasoningDetails: encryptedOnly,
+			wantHasThinking:  false,
+			wantThinking:     "",
+			wantDialogue:     "Encrypted reply.",
+			wantContent:      "Encrypted reply.",
+		},
+		{
+			name:             "openrouter_summary_and_text",
+			content:          "OpenRouter reply.",
+			reasoningDetails: openRouterDetails,
+			wantHasThinking:  true,
+			wantThinking:     "Short summary.\n\nDetailed step.",
+			wantDialogue:     "OpenRouter reply.",
+			wantContent:      "[Thinking]\nShort summary.\n\nDetailed step.\n[/Thinking]\nOpenRouter reply.",
+		},
+		{
+			name:            "codex_reasoning_summary_strips_encrypted_content",
+			content:         "Codex reply.",
+			codexReasoning:  codexWithSummary,
+			wantHasThinking: true,
+			wantThinking:    "Checking parser state",
+			wantDialogue:    "Codex reply.",
+			wantContent:     "[Thinking]\nChecking parser state\n[/Thinking]\nCodex reply.",
+		},
+		{
+			name:            "codex_reasoning_encrypted_only",
+			content:         "Codex opaque reply.",
+			codexReasoning:  codexEncryptedOnly,
+			wantHasThinking: false,
+			wantThinking:    "",
+			wantDialogue:    "Codex opaque reply.",
+			wantContent:     "Codex opaque reply.",
+		},
+		{
+			name:             "plain_string_reasoning_details_preserved",
+			content:          "Plain fallback reply.",
+			reasoningDetails: "deep thought",
+			wantHasThinking:  true,
+			wantThinking:     "deep thought",
+			wantDialogue:     "Plain fallback reply.",
+			wantContent:      "[Thinking]\ndeep thought\n[/Thinking]\nPlain fallback reply.",
+		},
+		{
+			name:             "explicit_reasoning_wins_over_details",
+			content:          "Combined reply.",
+			reasoning:        "Primary reasoning.",
+			reasoningDetails: nativeWithThinking,
+			wantHasThinking:  true,
+			wantThinking:     "Primary reasoning.",
+			wantDialogue:     "Combined reply.",
+			wantContent:      "[Thinking]\nPrimary reasoning.\n[/Thinking]\nCombined reply.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("state_db/"+tc.name, func(t *testing.T) {
+			msgs := convertHermesStateMessages([]hermesStateMessage{
+				{role: "user", content: "User question"},
+				{
+					role:                "assistant",
+					content:             tc.content,
+					reasoning:           tc.reasoning,
+					reasoningContent:    tc.reasoningContent,
+					reasoningDetails:    tc.reasoningDetails,
+					codexReasoningItems: tc.codexReasoning,
+					toolCalls:           tc.toolCalls,
+				},
+				{role: "tool", content: "tool output", toolCallID: "call_1"},
+			})
+			require.Len(t, msgs, 3)
+
+			require.Equal(t, new("User question"), msgs[0].DialogueText)
+			require.Equal(t, new(""), msgs[2].DialogueText)
+
+			got := msgs[1]
+			assert.Equal(t, tc.wantHasThinking, got.HasThinking)
+			assert.Equal(t, tc.wantThinking, got.ThinkingText)
+			require.NotNil(t, got.DialogueText)
+			assert.Equal(t, tc.wantDialogue, *got.DialogueText)
+			assert.Equal(t, tc.wantContent, got.Content)
+
+			for _, forbidden := range []string{"native_assistant", sig, redactedBlob, encryptedCodex, "encrypted_content"} {
+				assert.NotContains(t, got.Content, forbidden)
+				assert.NotContains(t, got.ThinkingText, forbidden)
+				assert.NotContains(t, *got.DialogueText, forbidden)
+			}
+		})
+	}
+
+	t.Run("json_and_jsonl_paths", func(t *testing.T) {
+		jsonDoc := `{
+			"messages": [
+				{"role": "user", "content": "Hello JSON", "timestamp": "2026-04-03T15:00:00.000000"},
+				{"role": "assistant", "content": "Visible JSON answer.", "reasoning_details": ` + nativeWithThinking + `, "timestamp": "2026-04-03T15:00:01.000000"},
+				{"role": "assistant", "content": "Clean JSON answer.", "reasoning_details": ` + nativeWithoutThinking + `, "timestamp": "2026-04-03T15:00:02.000000"}
+			]
+		}`
+		_, jsonMsgs := runHermesJSONTest(t, "", jsonDoc)
+		require.Len(t, jsonMsgs, 3)
+		assert.Equal(t, new("Hello JSON"), jsonMsgs[0].DialogueText)
+		assert.True(t, jsonMsgs[1].HasThinking)
+		assert.Equal(t, "Inspecting the schema layout.", jsonMsgs[1].ThinkingText)
+		assert.Equal(t, new("Visible JSON answer."), jsonMsgs[1].DialogueText)
+		assert.NotContains(t, jsonMsgs[1].Content, sig)
+		assert.NotContains(t, jsonMsgs[1].Content, "native_assistant")
+		assert.False(t, jsonMsgs[2].HasThinking)
+		assert.Empty(t, jsonMsgs[2].ThinkingText)
+		assert.Equal(t, "Clean JSON answer.", jsonMsgs[2].Content)
+		assert.Equal(t, new("Clean JSON answer."), jsonMsgs[2].DialogueText)
+
+		jsonlDoc := strings.Join([]string{
+			`{"role":"session_meta","platform":"darwin","timestamp":"2026-04-03T15:00:00.000000"}`,
+			`{"role":"user","content":"Hello JSONL","timestamp":"2026-04-03T15:00:01.000000"}`,
+			`{"role":"assistant","content":"Visible JSONL answer.","reasoning_details":` + nativeWithThinking + `,"timestamp":"2026-04-03T15:00:02.000000"}`,
+			`{"role":"assistant","content":"Clean JSONL answer.","reasoning_details":` + nativeWithoutThinking + `,"timestamp":"2026-04-03T15:00:03.000000"}`,
+		}, "\n")
+		_, jsonlMsgs := runHermesJSONLTest(t, "", jsonlDoc)
+		require.Len(t, jsonlMsgs, 3)
+		assert.Equal(t, new("Hello JSONL"), jsonlMsgs[0].DialogueText)
+		assert.True(t, jsonlMsgs[1].HasThinking)
+		assert.Equal(t, "Inspecting the schema layout.", jsonlMsgs[1].ThinkingText)
+		assert.Equal(t, new("Visible JSONL answer."), jsonlMsgs[1].DialogueText)
+		assert.NotContains(t, jsonlMsgs[1].Content, sig)
+		assert.False(t, jsonlMsgs[2].HasThinking)
+		assert.Equal(t, "Clean JSONL answer.", jsonlMsgs[2].Content)
+		assert.Equal(t, new("Clean JSONL answer."), jsonlMsgs[2].DialogueText)
+	})
+
+	t.Run("state_quality_ignores_opaque_envelope_without_thinking", func(t *testing.T) {
+		plainScore := hermesStateQuality([]hermesStateMessage{{role: "assistant", content: "ok"}})
+		opaqueScore := hermesStateQuality([]hermesStateMessage{{role: "assistant", content: "ok", reasoningDetails: nativeWithoutThinking}})
+		assert.Equal(t, plainScore, opaqueScore)
+	})
+}
