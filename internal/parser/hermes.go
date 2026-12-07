@@ -29,7 +29,10 @@ import (
 
 const hermesIDPrefix = string(AgentHermes) + ":"
 
-var hermesCronSessionID = regexp.MustCompile(`^cron_([A-Za-z0-9][A-Za-z0-9._-]*)_\d{8}_\d{6}$`)
+var (
+	hermesCronSessionID = regexp.MustCompile(`^cron_([A-Za-z0-9][A-Za-z0-9._-]*)_\d{8}_\d{6}$`)
+	hermesPrunedExitRe  = regexp.MustCompile(`-> exit (-?\d+)(?:\b|,|$)`)
+)
 
 // hermesCronAncestorsQuery returns every ancestor row reachable from one
 // session ID. UNION drops a repeated (id, parent) row, which ends the walk
@@ -111,8 +114,12 @@ func parseHermesToolCall(tc gjson.Result) (ParsedToolCall, bool) {
 	}
 
 	inputJSON := hermesToolInputJSON(tc)
+	toolUseID := tc.Get("id").Str
+	if toolUseID == "" {
+		toolUseID = tc.Get("call_id").Str
+	}
 	toolCall := ParsedToolCall{
-		ToolUseID: tc.Get("id").Str,
+		ToolUseID: toolUseID,
 		ToolName:  name,
 		Category:  NormalizeToolCategory(name),
 		InputJSON: inputJSON,
@@ -121,6 +128,188 @@ func parseHermesToolCall(tc gjson.Result) (ParsedToolCall, bool) {
 		toolCall.SkillName = gjson.Get(inputJSON, "name").Str
 	}
 	return toolCall, true
+}
+
+func hermesToolResultContent(res gjson.Result) string {
+	if res.Type == gjson.String {
+		return res.Str
+	}
+	if res.Exists() && res.Type != gjson.Null {
+		return res.Raw
+	}
+	return ""
+}
+
+func buildHermesToolResult(toolCallID, content string) ParsedToolResult {
+	quoted, _ := json.Marshal(content)
+	return ParsedToolResult{
+		ToolUseID:     toolCallID,
+		Source:        "tool_result",
+		Status:        classifyHermesToolResultStatus(content),
+		ContentRaw:    string(quoted),
+		ContentLength: len(content),
+	}
+}
+
+// extractLeadingJSONObject reads the first JSON object at the start of s,
+// ignoring trailing non-JSON notes that Hermes hooks/plugins append (for
+// example "\n\n[Tool loop warning: ...]" or failure-ledger reminders).
+func extractLeadingJSONObject(s string) ([]byte, bool) {
+	if len(s) < 2 || s[0] != '{' {
+		return nil, false
+	}
+	dec := jsontext.NewDecoder(strings.NewReader(s))
+	val, err := dec.ReadValue()
+	if err != nil || len(val) < 2 || val[0] != '{' {
+		return nil, false
+	}
+	return val, true
+}
+
+func isHermesDeniedError(rawStatus, errText string) bool {
+	switch rawStatus {
+	case "blocked", "denied", "rejected":
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(errText))
+	if strings.HasPrefix(lower, "blocked") ||
+		strings.HasPrefix(lower, "denied") ||
+		strings.HasPrefix(lower, "refusing to ") {
+		return true
+	}
+	for _, token := range []string{"deny rule", "not consented", "user rejected", "approval"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHermesCancelledError(rawStatus, errText string) bool {
+	switch rawStatus {
+	case "cancelled", "canceled", "interrupted":
+		return true
+	}
+	lower := strings.ToLower(errText)
+	for _, token := range []string{"cancelled", "canceled", "interrupted by user"} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+// classifyHermesToolResultStatus derives a canonical AgentsView tool result
+// event status ("completed", "errored", "denied", "cancelled", or "") from a
+// Hermes role="tool" message payload so structured tool_result_events and
+// tool-health / runaway-loop signals remain accurate even when archive_content
+// strips tool payloads.
+func classifyHermesToolResultStatus(content string) string {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" {
+		return ""
+	}
+	if objBytes, ok := extractLeadingJSONObject(trimmed); ok {
+		obj := gjson.ParseBytes(objBytes)
+		rawStatus := strings.ToLower(strings.TrimSpace(obj.Get("status").Str))
+		errField := obj.Get("error")
+		hasErr := errField.Exists() &&
+			errField.Type != gjson.Null &&
+			errField.Type != gjson.False &&
+			!(errField.Type == gjson.String && strings.TrimSpace(errField.Str) == "")
+		var errText string
+		if hasErr {
+			switch {
+			case errField.Type == gjson.String:
+				errText = errField.Str
+			case errField.IsObject():
+				errText = errField.Get("message").Str
+				if errText == "" {
+					errText = errField.Raw
+				}
+			default:
+				errText = errField.Raw
+			}
+			if isHermesDeniedError(rawStatus, errText) {
+				return "denied"
+			}
+			if isHermesCancelledError(rawStatus, errText) {
+				return "cancelled"
+			}
+			return "errored"
+		}
+		if obj.Get("is_error").Type == gjson.True {
+			return "errored"
+		}
+		exitCode := obj.Get("exit_code")
+		if exitCode.Exists() && exitCode.Type == gjson.Number && exitCode.Num != 0 {
+			switch rawStatus {
+			case "blocked", "denied", "rejected":
+				return "denied"
+			case "cancelled", "canceled", "interrupted":
+				return "cancelled"
+			default:
+				return "errored"
+			}
+		}
+		okField := obj.Get("ok")
+		successField := obj.Get("success")
+		if (okField.Exists() && okField.Type == gjson.False) ||
+			(successField.Exists() && successField.Type == gjson.False) {
+			if isHermesDeniedError(rawStatus, errText) {
+				return "denied"
+			}
+			if isHermesCancelledError(rawStatus, errText) {
+				return "cancelled"
+			}
+			return "errored"
+		}
+		switch rawStatus {
+		case "error", "errored", "failed", "failure":
+			return "errored"
+		case "timeout":
+			if obj.Get("process_running").Type != gjson.True {
+				return "errored"
+			}
+		case "denied", "rejected":
+			return "denied"
+		case "blocked":
+			// Distinguish policy/approval blocks from domain payloads such as
+			// kanban_block returning {"ok": true, "task_id": "...", "status": "blocked"}.
+			if okField.Type != gjson.True && successField.Type != gjson.True && !obj.Get("task_id").Exists() {
+				return "denied"
+			}
+		case "cancelled", "canceled", "interrupted":
+			return "cancelled"
+		}
+		if (exitCode.Exists() && exitCode.Type == gjson.Number && exitCode.Num == 0) ||
+			okField.Type == gjson.True ||
+			successField.Type == gjson.True ||
+			rawStatus == "success" || rawStatus == "ok" || rawStatus == "completed" {
+			return "completed"
+		}
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") && strings.Contains(trimmed, "BLOCKED, not run") {
+		return "denied"
+	}
+	if strings.HasPrefix(trimmed, "[terminal] ") {
+		if match := hermesPrunedExitRe.FindStringSubmatch(trimmed); match != nil {
+			if match[1] == "0" {
+				return "completed"
+			}
+			return "errored"
+		}
+	}
+	if strings.HasPrefix(trimmed, "BLOCKED:") ||
+		strings.HasPrefix(trimmed, "BLOCKED (") ||
+		strings.HasPrefix(trimmed, "DENIED:") {
+		return "denied"
+	}
+	if strings.HasPrefix(trimmed, "Error: ") || strings.HasPrefix(trimmed, "ERROR: ") {
+		return "errored"
+	}
+	return ""
 }
 
 // parseArchive parses a Hermes root directory. If a state.db is present, it
@@ -345,26 +534,21 @@ func parseHermesJSONLSession(path, project, machine string) (*ParsedSession, []P
 			// tool_call_id linking back to the assistant's tool call.
 			toolCallID := gjson.Get(line, "tool_call_id").Str
 			if toolCallID == "" {
+				toolCallID = gjson.Get(line, "call_id").Str
+			}
+			if toolCallID == "" {
 				continue
 			}
-			content := gjson.Get(line, "content").Str
-			contentLen := len(content)
-
-			// Preserve tool output as JSON-quoted string so
-			// pairToolResults / DecodeContent can surface it in the UI.
-			quoted, _ := json.Marshal(content)
+			content := hermesToolResultContent(gjson.Get(line, "content"))
+			result := buildHermesToolResult(toolCallID, content)
 
 			messages = append(messages, ParsedMessage{
 				Ordinal:       ordinal,
 				Role:          RoleUser,
 				Content:       "",
 				Timestamp:     ts,
-				ContentLength: contentLen,
-				ToolResults: []ParsedToolResult{{
-					ToolUseID:     toolCallID,
-					ContentRaw:    string(quoted),
-					ContentLength: contentLen,
-				}},
+				ContentLength: result.ContentLength,
+				ToolResults:   []ParsedToolResult{result},
 			})
 			ordinal++
 		}
@@ -541,26 +725,21 @@ func parseHermesJSONSession(path, project, machine string) (*ParsedSession, []Pa
 		case "tool":
 			toolCallID := msg.Get("tool_call_id").Str
 			if toolCallID == "" {
+				toolCallID = msg.Get("call_id").Str
+			}
+			if toolCallID == "" {
 				return true
 			}
-			content := msg.Get("content").Str
-			contentLen := len(content)
-
-			// Preserve tool output as JSON-quoted string so
-			// pairToolResults / DecodeContent can surface it in the UI.
-			quoted, _ := json.Marshal(content)
+			content := hermesToolResultContent(msg.Get("content"))
+			result := buildHermesToolResult(toolCallID, content)
 
 			messages = append(messages, ParsedMessage{
 				Ordinal:       ordinal,
 				Role:          RoleUser,
 				Content:       "",
 				Timestamp:     msgTS,
-				ContentLength: contentLen,
-				ToolResults: []ParsedToolResult{{
-					ToolUseID:     toolCallID,
-					ContentRaw:    string(quoted),
-					ContentLength: contentLen,
-				}},
+				ContentLength: result.ContentLength,
+				ToolResults:   []ParsedToolResult{result},
 			})
 			ordinal++
 		}
@@ -1557,17 +1736,13 @@ func convertHermesStateMessages(
 			if hm.toolCallID == "" {
 				continue
 			}
-			quoted, _ := json.Marshal(hm.content)
+			result := buildHermesToolResult(hm.toolCallID, hm.content)
 			msgs = append(msgs, ParsedMessage{
 				Ordinal:       ordinal,
 				Role:          RoleUser,
 				Timestamp:     hm.timestamp,
-				ContentLength: len(hm.content),
-				ToolResults: []ParsedToolResult{{
-					ToolUseID:     hm.toolCallID,
-					ContentRaw:    string(quoted),
-					ContentLength: len(hm.content),
-				}},
+				ContentLength: result.ContentLength,
+				ToolResults:   []ParsedToolResult{result},
 			})
 		}
 	}
