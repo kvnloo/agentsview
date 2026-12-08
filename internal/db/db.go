@@ -761,9 +761,15 @@ CREATE INDEX IF NOT EXISTS idx_provider_freshness_updated_at
 // token_count.total_token_usage diverge. Re-parse Codex-format sessions whose
 // transcripts contain token_usage_record in place; source and session
 // identities are unchanged.)
+// (210: Hermes parser emits structured tool_result events with classified
+// status metadata ("completed", "errored", "denied", "cancelled") across
+// state.db, JSONL, and JSON transcripts so tool_result_events, tool failure
+// counts, and runaway tool loop detection work even under transcript-only
+// archive projection. Re-parse Hermes and Augure Desktop sources in place;
+// source and session identities are unchanged.)
 const (
 	codexUsageClassificationDataVersion = 204
-	dataVersion                         = 209
+	dataVersion                         = 210
 )
 
 const archiveOnlyVersionBase = 1 << 20
