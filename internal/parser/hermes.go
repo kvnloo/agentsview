@@ -279,10 +279,16 @@ func parseHermesJSONLSession(path, project, machine string) (*ParsedSession, []P
 				)
 			}
 
+			var dialogue *string
+			if !isCompact {
+				dialogue = new(displayContent)
+			}
+
 			messages = append(messages, ParsedMessage{
 				Ordinal:           ordinal,
 				Role:              RoleUser,
 				Content:           displayContent,
+				DialogueText:      dialogue,
 				Timestamp:         ts,
 				ContentLength:     len(content),
 				IsSystem:          isCompact,
@@ -296,14 +302,14 @@ func parseHermesJSONLSession(path, project, machine string) (*ParsedSession, []P
 			}
 
 		case "assistant":
-			content := gjson.Get(line, "content").Str
-			content = strings.TrimSpace(content)
-			reasoning := gjson.Get(line, "reasoning").Str
+			parsedLine := gjson.Parse(line)
+			content := strings.TrimSpace(parsedLine.Get("content").Str)
+			reasoning := extractHermesJSONReasoning(parsedLine)
 			hasThinking := reasoning != ""
 
 			// Extract tool calls from the assistant message.
 			var toolCalls []ParsedToolCall
-			tcArray := gjson.Get(line, "tool_calls")
+			tcArray := parsedLine.Get("tool_calls")
 			if tcArray.IsArray() {
 				tcArray.ForEach(func(_, tc gjson.Result) bool {
 					if toolCall, ok := parseHermesToolCall(tc); ok {
@@ -314,15 +320,7 @@ func parseHermesJSONLSession(path, project, machine string) (*ParsedSession, []P
 			}
 			hasToolUse := len(toolCalls) > 0
 
-			// Build display content: include reasoning if present.
-			displayContent := content
-			if hasThinking && content == "" {
-				// Assistant message with only reasoning and tool calls.
-				displayContent = ""
-			}
-			if hasThinking {
-				displayContent = "[Thinking]\n" + reasoning + "\n[/Thinking]\n" + displayContent
-			}
+			displayContent := formatHermesDisplayContent(reasoning, content)
 
 			if displayContent == "" && len(toolCalls) == 0 {
 				continue
@@ -332,6 +330,8 @@ func parseHermesJSONLSession(path, project, machine string) (*ParsedSession, []P
 				Ordinal:       ordinal,
 				Role:          RoleAssistant,
 				Content:       displayContent,
+				DialogueText:  new(content),
+				ThinkingText:  reasoning,
 				Timestamp:     ts,
 				HasThinking:   hasThinking,
 				HasToolUse:    hasToolUse,
@@ -358,6 +358,7 @@ func parseHermesJSONLSession(path, project, machine string) (*ParsedSession, []P
 				Ordinal:       ordinal,
 				Role:          RoleUser,
 				Content:       "",
+				DialogueText:  new(""),
 				Timestamp:     ts,
 				ContentLength: contentLen,
 				ToolResults: []ParsedToolResult{{
@@ -478,10 +479,16 @@ func parseHermesJSONSession(path, project, machine string) (*ParsedSession, []Pa
 				)
 			}
 
+			var dialogue *string
+			if !isCompact {
+				dialogue = new(displayContent)
+			}
+
 			messages = append(messages, ParsedMessage{
 				Ordinal:           ordinal,
 				Role:              RoleUser,
 				Content:           displayContent,
+				DialogueText:      dialogue,
 				Timestamp:         msgTS,
 				ContentLength:     len(content),
 				IsSystem:          isCompact,
@@ -496,10 +503,7 @@ func parseHermesJSONSession(path, project, machine string) (*ParsedSession, []Pa
 
 		case "assistant":
 			content := strings.TrimSpace(msg.Get("content").Str)
-			reasoning := msg.Get("reasoning").Str
-			if reasoning == "" {
-				reasoning = msg.Get("reasoning_details").Str
-			}
+			reasoning := extractHermesJSONReasoning(msg)
 			hasThinking := reasoning != ""
 
 			var toolCalls []ParsedToolCall
@@ -514,13 +518,7 @@ func parseHermesJSONSession(path, project, machine string) (*ParsedSession, []Pa
 			}
 			hasToolUse := len(toolCalls) > 0
 
-			displayContent := content
-			if hasThinking && content == "" {
-				displayContent = ""
-			}
-			if hasThinking {
-				displayContent = "[Thinking]\n" + reasoning + "\n[/Thinking]\n" + displayContent
-			}
+			displayContent := formatHermesDisplayContent(reasoning, content)
 
 			if displayContent == "" && len(toolCalls) == 0 {
 				return true
@@ -530,6 +528,8 @@ func parseHermesJSONSession(path, project, machine string) (*ParsedSession, []Pa
 				Ordinal:       ordinal,
 				Role:          RoleAssistant,
 				Content:       displayContent,
+				DialogueText:  new(content),
+				ThinkingText:  reasoning,
 				Timestamp:     msgTS,
 				HasThinking:   hasThinking,
 				HasToolUse:    hasToolUse,
@@ -554,6 +554,7 @@ func parseHermesJSONSession(path, project, machine string) (*ParsedSession, []Pa
 				Ordinal:       ordinal,
 				Role:          RoleUser,
 				Content:       "",
+				DialogueText:  new(""),
 				Timestamp:     msgTS,
 				ContentLength: contentLen,
 				ToolResults: []ParsedToolResult{{
@@ -1506,10 +1507,15 @@ func convertHermesStateMessages(
 			}
 			display := stripHermesSkillPrefix(content)
 			isCompact := isHermesCompactBoundary(display)
+			var dialogue *string
+			if !isCompact {
+				dialogue = new(display)
+			}
 			msgs = append(msgs, ParsedMessage{
 				Ordinal:           ordinal,
 				Role:              RoleUser,
 				Content:           display,
+				DialogueText:      dialogue,
 				Timestamp:         hm.timestamp,
 				ContentLength:     len(content),
 				IsSystem:          isCompact,
@@ -1519,16 +1525,9 @@ func convertHermesStateMessages(
 			})
 		case "assistant":
 			content := strings.TrimSpace(hm.content)
-			reasoning := firstNonEmptyHermes(
-				hm.reasoning, hm.reasoningContent,
-				hm.reasoningDetails, hm.codexReasoningItems,
-			)
-			display := content
+			reasoning := extractHermesStateReasoning(hm)
 			hasThinking := reasoning != ""
-			if hasThinking {
-				display = "[Thinking]\n" + reasoning +
-					"\n[/Thinking]\n" + display
-			}
+			display := formatHermesDisplayContent(reasoning, content)
 			var toolCalls []ParsedToolCall
 			if gjson.Valid(hm.toolCalls) {
 				gjson.Parse(hm.toolCalls).ForEach(
@@ -1547,6 +1546,8 @@ func convertHermesStateMessages(
 				Ordinal:       ordinal,
 				Role:          RoleAssistant,
 				Content:       display,
+				DialogueText:  new(content),
+				ThinkingText:  reasoning,
 				Timestamp:     hm.timestamp,
 				HasThinking:   hasThinking,
 				HasToolUse:    len(toolCalls) > 0,
@@ -1561,6 +1562,7 @@ func convertHermesStateMessages(
 			msgs = append(msgs, ParsedMessage{
 				Ordinal:       ordinal,
 				Role:          RoleUser,
+				DialogueText:  new(""),
 				Timestamp:     hm.timestamp,
 				ContentLength: len(hm.content),
 				ToolResults: []ParsedToolResult{{
@@ -1599,10 +1601,7 @@ func hermesStateQuality(msgs []hermesStateMessage) int {
 		if msg.toolCalls != "" {
 			score += 100
 		}
-		if firstNonEmptyHermes(
-			msg.reasoning, msg.reasoningContent,
-			msg.reasoningDetails, msg.codexReasoningItems,
-		) != "" {
+		if extractHermesStateReasoning(msg) != "" {
 			score += 50
 		}
 	}
@@ -1683,13 +1682,241 @@ func sourceTypeIf(ok bool, value string) string {
 	return ""
 }
 
-func firstNonEmptyHermes(values ...string) string {
-	for _, value := range values {
-		if value != "" {
-			return value
-		}
+func formatHermesDisplayContent(reasoning, content string) string {
+	if reasoning == "" {
+		return content
+	}
+	if content == "" {
+		return "[Thinking]\n" + reasoning + "\n[/Thinking]"
+	}
+	return "[Thinking]\n" + reasoning + "\n[/Thinking]\n" + content
+}
+
+func extractHermesStateReasoning(hm hermesStateMessage) string {
+	if s := strings.TrimSpace(hm.reasoning); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(hm.reasoningContent); s != "" {
+		return s
+	}
+	if s := extractHermesReasoningDetailsString(hm.reasoningDetails); s != "" {
+		return s
+	}
+	return extractHermesCodexReasoningString(hm.codexReasoningItems)
+}
+
+func extractHermesJSONReasoning(msg gjson.Result) string {
+	if s := strings.TrimSpace(msg.Get("reasoning").Str); s != "" {
+		return strings.Clone(s)
+	}
+	if s := strings.TrimSpace(msg.Get("reasoning_content").Str); s != "" {
+		return strings.Clone(s)
+	}
+	if s := extractHermesReasoningDetailsResult(msg.Get("reasoning_details")); s != "" {
+		return s
+	}
+	return extractHermesCodexReasoningResult(msg.Get("codex_reasoning_items"))
+}
+
+func extractHermesReasoningDetailsResult(res gjson.Result) string {
+	if !res.Exists() || res.Type == gjson.Null {
+		return ""
+	}
+	if res.IsArray() || res.IsObject() {
+		return extractHermesReasoningDetailsJSON(res)
+	}
+	if res.Type == gjson.String {
+		return extractHermesReasoningDetailsString(res.Str)
 	}
 	return ""
+}
+
+// extractHermesReasoningDetailsString extracts human-readable thinking prose
+// from a Hermes reasoning_details field. Structured JSON payloads (including
+// native_assistant envelopes with base64 signatures, Anthropic thinking
+// blocks, OpenRouter reasoning_details, and encrypted/redacted blocks) are
+// parsed for their readable thinking text only; raw JSON and opaque signature
+// blobs are never emitted. Plain non-JSON prose strings are kept as-is.
+func extractHermesReasoningDetailsString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{") {
+		if gjson.Valid(trimmed) {
+			return extractHermesReasoningDetailsJSON(gjson.Parse(trimmed))
+		}
+		if looksLikeHermesOpaqueReasoningEnvelope(trimmed) {
+			return ""
+		}
+	}
+	return strings.Clone(trimmed)
+}
+
+func looksLikeHermesOpaqueReasoningEnvelope(s string) bool {
+	return strings.Contains(s, `"native_assistant"`) ||
+		strings.Contains(s, `"redacted_thinking"`) ||
+		strings.Contains(s, `"reasoning.encrypted"`) ||
+		strings.Contains(s, `"encrypted_content"`) ||
+		strings.Contains(s, `"signature"`)
+}
+
+func extractHermesReasoningDetailsJSON(v gjson.Result) string {
+	var parts []string
+	seen := make(map[string]struct{})
+	if v.IsArray() {
+		v.ForEach(func(_, item gjson.Result) bool {
+			collectHermesReasoningDetailObject(item, &parts, seen)
+			return true
+		})
+	} else if v.IsObject() {
+		collectHermesReasoningDetailObject(v, &parts, seen)
+	}
+	return strings.Clone(strings.Join(parts, "\n\n"))
+}
+
+func collectHermesReasoningDetailObject(item gjson.Result, parts *[]string, seen map[string]struct{}) {
+	if !item.IsObject() {
+		return
+	}
+	typ := strings.TrimSpace(item.Get("type").Str)
+	switch {
+	case typ == "redacted_thinking",
+		typ == "reasoning.encrypted",
+		typ == "encrypted",
+		typ == "text",
+		typ == "tool_use",
+		typ == "toolCall",
+		typ == "tool_result",
+		typ == "bedrock_reasoning_model",
+		strings.HasSuffix(typ, ".encrypted"):
+		return
+	}
+	// Native assistant replay envelopes (e.g.
+	// claude-subscription-directsdk-experimental.native_assistant) embed the
+	// provider's full assistant response including text, tool_use, and signed
+	// thinking blocks. Only human-readable thinking text belongs in thinking.
+	if msgs := item.Get("messages"); msgs.IsArray() {
+		msgs.ForEach(func(_, msg gjson.Result) bool {
+			blocks := msg.Get("content")
+			if !blocks.IsArray() {
+				return true
+			}
+			blocks.ForEach(func(_, block gjson.Result) bool {
+				if block.Get("type").Str != "thinking" {
+					return true
+				}
+				if t := hermesReasoningTextField(block.Get("thinking")); t != "" {
+					appendUniqueHermesReasoning(parts, seen, t)
+				} else if t := hermesReasoningTextField(block.Get("text")); t != "" {
+					appendUniqueHermesReasoning(parts, seen, t)
+				}
+				return true
+			})
+			return true
+		})
+		return
+	}
+	switch typ {
+	case "thinking":
+		if t := hermesReasoningTextField(item.Get("thinking")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		} else if t := hermesReasoningTextField(item.Get("text")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		}
+	case "reasoning.summary":
+		appendUniqueHermesReasoning(parts, seen, hermesReasoningTextField(item.Get("summary")))
+	case "reasoning.text":
+		appendUniqueHermesReasoning(parts, seen, hermesReasoningTextField(item.Get("text")))
+	case "reasoning":
+		if t := hermesReasoningTextField(item.Get("summary")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		} else if t := hermesReasoningTextField(item.Get("thinking")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		} else if t := codexReasoningText(item.Get("content")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		} else if t := hermesReasoningTextField(item.Get("text")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		}
+	case "":
+		if t := hermesReasoningTextField(item.Get("thinking")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		} else if t := hermesReasoningTextField(item.Get("summary")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		} else if t := hermesReasoningTextField(item.Get("text")); t != "" {
+			appendUniqueHermesReasoning(parts, seen, t)
+		}
+	}
+}
+
+func extractHermesCodexReasoningResult(res gjson.Result) string {
+	if !res.Exists() || res.Type == gjson.Null {
+		return ""
+	}
+	if res.IsArray() || res.IsObject() {
+		return extractHermesCodexReasoningJSON(res)
+	}
+	if res.Type == gjson.String {
+		return extractHermesCodexReasoningString(res.Str)
+	}
+	return ""
+}
+
+func extractHermesCodexReasoningString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if (strings.HasPrefix(trimmed, "[") || strings.HasPrefix(trimmed, "{")) && gjson.Valid(trimmed) {
+		return extractHermesCodexReasoningJSON(gjson.Parse(trimmed))
+	}
+	return ""
+}
+
+func extractHermesCodexReasoningJSON(v gjson.Result) string {
+	var parts []string
+	seen := make(map[string]struct{})
+	visit := func(item gjson.Result) {
+		if !item.IsObject() {
+			return
+		}
+		text := codexReasoningText(item.Get("summary"))
+		if text == "" {
+			text = codexReasoningText(item.Get("content"))
+		}
+		appendUniqueHermesReasoning(&parts, seen, text)
+	}
+	if v.IsArray() {
+		v.ForEach(func(_, item gjson.Result) bool {
+			visit(item)
+			return true
+		})
+	} else if v.IsObject() {
+		visit(v)
+	}
+	return strings.Clone(strings.Join(parts, "\n\n"))
+}
+
+func hermesReasoningTextField(v gjson.Result) string {
+	if v.Type == gjson.String {
+		return strings.TrimSpace(v.Str)
+	}
+	if v.IsArray() {
+		return codexReasoningText(v)
+	}
+	return ""
+}
+
+func appendUniqueHermesReasoning(parts *[]string, seen map[string]struct{}, text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if _, ok := seen[text]; ok {
+		return
+	}
+	seen[text] = struct{}{}
+	*parts = append(*parts, text)
 }
 
 func isValidHermesSessionID(id string) bool {
