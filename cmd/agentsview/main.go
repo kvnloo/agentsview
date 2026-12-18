@@ -42,6 +42,7 @@ import (
 	"go.kenn.io/agentsview/internal/signals"
 	"go.kenn.io/agentsview/internal/sync"
 	"go.kenn.io/agentsview/internal/telemetry"
+	"go.kenn.io/agentsview/internal/tempdir"
 	"go.kenn.io/kit/atomicfile"
 )
 
@@ -98,7 +99,7 @@ func main() {
 	// production scans would suppress) can assert positive rule paths;
 	// the binary always wants the filter on.
 	secrets.EnableFixtureDeny()
-	ensureUsableTempDir(os.Stderr)
+	tempdir.Ensure(os.Stderr, config.ResolveDataDir)
 
 	stopOpenTelemetry := startOpenTelemetry(context.Background(), os.Stderr)
 	err := executeCLI()

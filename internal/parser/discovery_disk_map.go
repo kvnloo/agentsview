@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/tidwall/gjson"
+	"go.kenn.io/agentsview/internal/tempdir"
 )
 
 // discoveryDiskMap is a short-lived, disk-backed lookup used when discovery
@@ -74,7 +75,7 @@ func newDiscoveryDiskMapForContext(ctx context.Context) (*discoveryDiskMap, erro
 }
 
 func newDiscoveryDiskMap(ctx context.Context) (*discoveryDiskMap, error) {
-	file, err := os.CreateTemp("", "agentsview-discovery-map-*.db")
+	file, err := tempdir.CreateTemp("agentsview-discovery-map-*.db")
 	if err != nil {
 		return nil, err
 	}

@@ -15,6 +15,7 @@ import (
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/storage"
+	"go.kenn.io/agentsview/internal/tempdir"
 	kitvec "go.kenn.io/kit/vector"
 )
 
@@ -49,7 +50,7 @@ type VectorSpool struct {
 }
 
 func NewVectorSpool() (*VectorSpool, error) {
-	file, err := os.CreateTemp("", "agentsview-vectors-*")
+	file, err := tempdir.CreateTemp("agentsview-vectors-*")
 	if err != nil {
 		return nil, fmt.Errorf("create vector spool: %w", err)
 	}

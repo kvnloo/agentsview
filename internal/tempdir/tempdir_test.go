@@ -1,7 +1,8 @@
-package main
+package tempdir
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -10,16 +11,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// setTempDirEnv points every temp-dir variable os.TempDir reads on any
+// setEnv points every temp-dir variable os.TempDir reads on any
 // platform at dir, restoring them when the test ends.
-func setTempDirEnv(t *testing.T, dir string) {
+func setEnv(t *testing.T, dir string) {
 	t.Helper()
 	for _, key := range []string{"TMPDIR", "TMP", "TEMP", "SystemTemp"} {
 		t.Setenv(key, dir)
 	}
 }
 
-func TestEnsureUsableTempDir(t *testing.T) {
+// resolver returns a data-dir resolver and clears the remembered one when the
+// test ends.
+func resolver(t *testing.T, dataDir string) func() (string, error) {
+	t.Helper()
+	t.Cleanup(func() {
+		mu.Lock()
+		resolveDataDir = nil
+		mu.Unlock()
+	})
+	return func() (string, error) { return dataDir, nil }
+}
+
+func TestEnsure(t *testing.T) {
 	tests := []struct {
 		name       string
 		tempDir    func(root string) string
@@ -72,11 +85,11 @@ func TestEnsureUsableTempDir(t *testing.T) {
 			root := t.TempDir()
 			inherited := tt.tempDir(root)
 			dataDir := tt.dataDir(t, root)
-			t.Setenv("AGENTSVIEW_DATA_DIR", dataDir)
-			setTempDirEnv(t, inherited)
+			resolve := resolver(t, dataDir)
+			setEnv(t, inherited)
 
 			var stderr bytes.Buffer
-			ensureUsableTempDir(&stderr)
+			Ensure(&stderr, resolve)
 
 			want := tt.wantTemp(root, inherited, dataDir)
 			// The redirect is what is under test, so read the process temp
@@ -98,14 +111,14 @@ func TestEnsureUsableTempDir(t *testing.T) {
 	}
 }
 
-func TestEnsureUsableTempDirResolvesRelativeDataDir(t *testing.T) {
+func TestEnsureResolvesRelativeDataDir(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
-	t.Setenv("AGENTSVIEW_DATA_DIR", "data")
-	setTempDirEnv(t, filepath.Join(root, "missing"))
+	resolve := resolver(t, "data")
+	setEnv(t, filepath.Join(root, "missing"))
 
 	var stderr bytes.Buffer
-	ensureUsableTempDir(&stderr)
+	Ensure(&stderr, resolve)
 
 	got := os.TempDir() //nolint:usetesting // asserts the redirect
 	require.True(t, filepath.IsAbs(got), "temp dir %q is relative", got)
@@ -115,4 +128,49 @@ func TestEnsureUsableTempDirResolvesRelativeDataDir(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, os.SameFile(wantInfo, gotInfo),
 		"temp dir %q is not <cwd>/data/tmp", got)
+}
+
+func TestCreateTempRecoversFromDeletedTempDir(t *testing.T) {
+	root := t.TempDir()
+	inherited := filepath.Join(root, "tmp")
+	require.NoError(t, os.Mkdir(inherited, 0o700))
+	dataDir := filepath.Join(root, "data")
+	resolve := resolver(t, dataDir)
+	setEnv(t, inherited)
+	Ensure(io.Discard, resolve)
+
+	first, err := CreateTemp("first-*")
+	require.NoError(t, err)
+	require.NoError(t, first.Close())
+	assert.Equal(t, inherited, filepath.Dir(first.Name()))
+
+	// The daemon outlives the directory it probed at startup.
+	require.NoError(t, os.RemoveAll(inherited))
+
+	second, err := CreateTemp("second-*")
+	require.NoError(t, err)
+	require.NoError(t, second.Close())
+	assert.Equal(t, filepath.Join(dataDir, "tmp"), filepath.Dir(second.Name()))
+}
+
+func TestCreateTempWithoutDataDirReturnsError(t *testing.T) {
+	root := t.TempDir()
+	missing := filepath.Join(root, "missing")
+	resolver(t, "")
+	setEnv(t, missing)
+	Ensure(io.Discard, nil)
+
+	_, err := CreateTemp("x-*")
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestCreateTempKeepsOtherErrors(t *testing.T) {
+	root := t.TempDir()
+	resolve := resolver(t, filepath.Join(root, "data"))
+	setEnv(t, root)
+	Ensure(io.Discard, resolve)
+
+	_, err := CreateTemp("bad" + string(os.PathSeparator) + "*")
+	require.Error(t, err)
+	assert.Equal(t, root, os.TempDir()) //nolint:usetesting // asserts no redirect
 }

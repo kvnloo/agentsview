@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"github.com/gofrs/flock"
+	"go.kenn.io/agentsview/internal/tempdir"
 )
 
 const (
@@ -873,7 +874,7 @@ func publishUsageCache(
 func openTemporaryUsageCache(
 	ctx context.Context, databaseID string,
 ) (*usageCache, error) {
-	file, err := os.CreateTemp("", "agentsview-usage-cache-*.db")
+	file, err := tempdir.CreateTemp("agentsview-usage-cache-*.db")
 	if err != nil {
 		return nil, err
 	}

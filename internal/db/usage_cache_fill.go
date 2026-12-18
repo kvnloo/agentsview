@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"go.kenn.io/agentsview/internal/tempdir"
 	"go.kenn.io/agentsview/internal/usagefacts"
 )
 
@@ -414,7 +415,7 @@ type usageFactSpool struct {
 }
 
 func newUsageFactSpool(ctx context.Context) (*usageFactSpool, error) {
-	file, err := os.CreateTemp("", "agentsview-usage-facts-spool-*.db")
+	file, err := tempdir.CreateTemp("agentsview-usage-facts-spool-*.db")
 	if err != nil {
 		return nil, fmt.Errorf("creating usage fact spool: %w", err)
 	}
