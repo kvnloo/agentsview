@@ -143,7 +143,7 @@ func TestDeepSeekHarnessPlainAndMultiframeZstdNormalizeTheSameSession(t *testing
 
 			assistant := result.Messages[2]
 			assert.Equal(t, parser.RoleAssistant, assistant.Role)
-			assert.Equal(t, "answer final", assistant.Content)
+			assert.Equal(t, "[Thinking]\nthought final\n[/Thinking]\nanswer final", assistant.Content)
 			assert.Equal(t, "thought final", assistant.ThinkingText)
 			assert.True(t, assistant.HasThinking)
 			assert.Equal(t, "deepseek-chat", assistant.Model)
@@ -321,7 +321,7 @@ func TestDeepSeekHarnessRebuildsInterruptedReplyFromPackedChunks(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, result.Messages, 2)
 	partial := result.Messages[1]
-	assert.Equal(t, "authoritative interrupted", partial.Content)
+	assert.Equal(t, "[Thinking]\nstill working\n[/Thinking]\nauthoritative interrupted", partial.Content)
 	assert.Equal(t, "still working", partial.ThinkingText)
 	assert.Equal(t, "deepseek-reasoner", partial.Model)
 	assert.Equal(t, "aborted", partial.StopReason)
@@ -1521,7 +1521,7 @@ func TestDeepSeekHarnessV3SessionParses(t *testing.T) {
 
 	assistant := result.Messages[2]
 	assert.Equal(t, parser.RoleAssistant, assistant.Role)
-	assert.Equal(t, "answer", assistant.Content)
+	assert.Equal(t, "[Thinking]\nthink\n[/Thinking]\nanswer", assistant.Content)
 	assert.Equal(t, "think", assistant.ThinkingText)
 	assert.Equal(t, "deepseek-v4-flash", assistant.Model)
 	assert.Equal(t, "stop", assistant.StopReason)
@@ -2083,4 +2083,70 @@ func writeDeepSeekHarnessVersionedFixture(
 	}
 	require.NoError(t, os.WriteFile(path, encoded, 0o600))
 	return path
+}
+
+func TestDeepSeekHarnessReasoningRenderedInTranscriptContent(t *testing.T) {
+	t.Parallel()
+
+	records := []any{
+		deepSeekHarnessFixtureHeader("thinking-transcript", deepSeekHarnessFixtureCwd, nil),
+		deepSeekHarnessFixtureEvent(0, "turn/start", map[string]any{"turn": 1}, nil),
+		deepSeekHarnessFixtureEvent(1, "step/start", map[string]any{"turn": 1, "step": 1}, nil),
+		deepSeekHarnessFixtureEvent(2, "user/message", deepSeekHarnessUser("explain why", "user"), "append"),
+		deepSeekHarnessFixtureEvent(3, "request/header", deepSeekHarnessRequest("deepseek-reasoner"), nil),
+		deepSeekHarnessFixtureEvent(4, "assistant/message", map[string]any{
+			"turn": 1, "step": 1,
+			"message": map[string]any{
+				"id": "assistant-1", "role": "assistant",
+				"source": map[string]any{"kind": "model", "provider": "deepseek", "model": "deepseek-reasoner"},
+				"content": []any{
+					map[string]any{"type": "reasoning", "text": "first thought"},
+					map[string]any{"type": "text", "text": "middle answer"},
+					map[string]any{"type": "reasoning", "text": "second thought"},
+					map[string]any{"type": "reasoning", "text": ""},
+					map[string]any{"type": "text", "text": "final answer"},
+				},
+			},
+			"finish": map[string]any{"kind": "stop"},
+			"usage":  deepSeekHarnessUsageMap(10, 5, 0, 2, 0),
+		}, "append"),
+		deepSeekHarnessFixtureEvent(5, "step/end", map[string]any{"turn": 1, "step": 1}, nil),
+		deepSeekHarnessFixtureEvent(6, "step/start", map[string]any{"turn": 1, "step": 2}, nil),
+		deepSeekHarnessFixtureEvent(7, "assistant/message", map[string]any{
+			"turn": 1, "step": 2,
+			"message": map[string]any{
+				"id": "assistant-2", "role": "assistant",
+				"source": map[string]any{"kind": "model", "provider": "deepseek", "model": "deepseek-reasoner"},
+				"content": []any{
+					map[string]any{"type": "reasoning", "text": "reasoning only step"},
+				},
+			},
+			"finish": map[string]any{"kind": "stop"},
+			"usage":  deepSeekHarnessUsageMap(12, 3, 0, 3, 0),
+		}, "append"),
+		deepSeekHarnessFixtureEvent(8, "step/end", map[string]any{"turn": 1, "step": 2}, nil),
+		deepSeekHarnessFixtureEvent(9, "turn/end", map[string]any{"turn": 1, "reason": map[string]any{"kind": "completed"}}, nil),
+	}
+
+	path := writeDeepSeekHarnessFixture(
+		t, t.TempDir(), "thinking-transcript", deepSeekHarnessFixtureCwd, "zstd", records,
+	)
+	result, err := parseDeepSeekHarnessSession(t.Context(), path, "")
+	require.NoError(t, err)
+	require.Len(t, result.Messages, 3)
+
+	interleaved := result.Messages[1]
+	assert.Equal(t,
+		"[Thinking]\nfirst thought\n[/Thinking]\nmiddle answer\n[Thinking]\nsecond thought\n[/Thinking]\nfinal answer",
+		interleaved.Content,
+	)
+	assert.Equal(t, "first thought\nsecond thought", interleaved.ThinkingText)
+	assert.True(t, interleaved.HasThinking)
+	assert.Equal(t, len(interleaved.Content), interleaved.ContentLength)
+
+	reasoningOnly := result.Messages[2]
+	assert.Equal(t, "[Thinking]\nreasoning only step\n[/Thinking]", reasoningOnly.Content)
+	assert.Equal(t, "reasoning only step", reasoningOnly.ThinkingText)
+	assert.True(t, reasoningOnly.HasThinking)
+	assert.Equal(t, len(reasoningOnly.Content), reasoningOnly.ContentLength)
 }

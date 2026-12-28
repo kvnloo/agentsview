@@ -1135,7 +1135,10 @@ func parseDeepSeekHarnessContent(
 			if err != nil {
 				return parser.ParsedMessage{}, err
 			}
-			thinking = append(thinking, text)
+			if text != "" {
+				visible = append(visible, "[Thinking]\n"+text+"\n[/Thinking]")
+				thinking = append(thinking, text)
+			}
 		case "image", "file":
 			if _, ok := fields["attachment"]; !ok {
 				return parser.ParsedMessage{}, fmt.Errorf("%s block has no attachment", blockType)
@@ -1191,8 +1194,7 @@ func deepSeekHarnessContentText(raw jsontext.Value) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parts := []string{parsed.Content, parsed.ThinkingText}
-	return strings.Trim(strings.Join(parts, "\n"), "\n"), nil
+	return parsed.Content, nil
 }
 
 func normalizeDeepSeekHarnessContentImages(
